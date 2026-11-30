@@ -6,11 +6,14 @@ Sub Calculate_All_PF()
     Dim i As Long
     Dim pf As Long
     Dim destCol As Long
-    Dim solverResult As Variant
+    Dim goalResult As Boolean
     Dim groupName As String
     Dim startL1 As Double
     Dim oldCalc As XlCalculation
     Dim oldScreen As Boolean
+    Dim errText As String
+
+    Const Tolerance As Double = 0.000001
 
     oldCalc = Application.Calculation
     oldScreen = Application.ScreenUpdating
@@ -26,18 +29,24 @@ Sub Calculate_All_PF()
     Application.ScreenUpdating = False
     Application.Calculation = xlCalculationAutomatic
 
+    ws.Activate
+
+    ' Проверяем целевую ячейку
+    If Not ws.Range("M2").HasFormula Then
+        Err.Raise 1001, , "В M2 должна быть формула"
+    End If
+
     ' 0 = не ПФ, 1 = ПФ
     For pf = 0 To 1
 
         For i = 1 To 6
 
-            ' 1. Подстановка общих параметров
+            ' 1. Подставляем параметры
             ws.Range("C2").Value2 = params(1, i)
             ws.Range("D2").Value2 = params(2, i)
 
             If pf = 0 Then
 
-                ' Не ПФ
                 groupName = "не ПФ"
 
                 ws.Range("H1").Value2 = params(4, i)
@@ -48,7 +57,6 @@ Sub Calculate_All_PF()
 
             Else
 
-                ' ПФ
                 groupName = "ПФ"
 
                 ws.Range("H1").Value2 = params(5, i)
@@ -64,55 +72,53 @@ Sub Calculate_All_PF()
                 Format(params(1, i), "0.00%") & _
                 " | Расчет " & (pf * 6 + i) & " из 12"
 
-            ' Начальное значение для Solver
+            ' Начальное значение для подбора
             ws.Range("L1").Value2 = startL1
 
+            ' 2. Пересчитываем формулы
+            Application.Calculate
+
+            Do While Application.CalculationState <> xlDone
+                DoEvents
+            Loop
+
+            ' 3. Подбираем L1, чтобы M2 = 0
             ws.Activate
 
-            ' 2. Полный пересчет Excel ПЕРЕД Solver
-            Application.CalculateFull
+            goalResult = ws.Range("M2").GoalSeek( _
+                Goal:=0, _
+                ChangingCell:=ws.Range("L1"))
+
+            ' 4. Пересчитываем формулы после подбора
+            Application.Calculate
 
             Do While Application.CalculationState <> xlDone
                 DoEvents
             Loop
 
-            ' 3. Настройка Solver
-            Application.Run "Solver.xlam!SolverReset"
-
-            Application.Run "Solver.xlam!SolverOk", _
-                "$M$2", 3, 0, "$L$1", 1
-
-            ' 4. Запуск Solver без диалогового окна
-            solverResult = Application.Run( _
-                "Solver.xlam!SolverSolve", True)
-
-            ' 5. Сохранение найденного решения
-            Application.Run "Solver.xlam!SolverFinish", 1
-
-            ' 6. Полный пересчет Excel ПОСЛЕ Solver
-            Application.CalculateFull
-
-            Do While Application.CalculationState <> xlDone
-                DoEvents
-            Loop
-
-            ' 7. Проверка результата Solver
+            ' 5. Проверяем результат
             If IsError(ws.Range("M2").Value2) Then
-                Err.Raise 1001, , "Ошибка в ячейке M2"
+                Err.Raise 1002, , "Ошибка в M2"
             End If
 
             If Not IsNumeric(ws.Range("M2").Value2) Then
-                Err.Raise 1002, , "M2 не содержит число"
+                Err.Raise 1003, , "M2 не содержит число"
             End If
 
-            If Abs(ws.Range("M2").Value2) > 0.000001 Then
-                Err.Raise 1003, , _
-                    "Solver не смог обнулить M2. Код: " & solverResult
+            If Abs(ws.Range("M2").Value2) > Tolerance Then
+                Err.Raise 1004, , _
+                    "Не удалось обнулить M2. " & _
+                    "Значение M2: " & ws.Range("M2").Value2
             End If
 
-            ' 8. Сохранение результатов только значениями
+            ' 6. Сохраняем результаты значениями
             tech.Cells(2, destCol).Resize(10, 1).Value2 = _
                 tech.Range("R2:R11").Value2
+
+            Debug.Print groupName, _
+                        Format(params(1, i), "0.00%"), _
+                        "L1=" & ws.Range("L1").Value2, _
+                        "M2=" & ws.Range("M2").Value2
 
         Next i
 
@@ -130,11 +136,13 @@ Sub Calculate_All_PF()
 
 ErrorHandler:
 
+    errText = Err.Description
+
     Application.Calculation = oldCalc
     Application.ScreenUpdating = oldScreen
     Application.StatusBar = False
 
-    MsgBox "Ошибка: " & Err.Description & vbCrLf & _
+    MsgBox "Ошибка: " & errText & vbCrLf & _
            "Группа: " & groupName & vbCrLf & _
            "Номер сценария: " & i, vbCritical
 
