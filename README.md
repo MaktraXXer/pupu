@@ -64,7 +64,10 @@ Sub Calculate_All_PF()
             ws.Range("L1").Value2 = startL1
 
             ws.Activate
-            Application.Calculate
+            Application.CalculateFull
+            Do While Application.CalculationState <> xlDone
+                DoEvents
+            Loop
 
             ' Настройка Solver
             Application.Run "Solver.xlam!SolverReset"
