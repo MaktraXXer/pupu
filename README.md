@@ -1,164 +1,256 @@
-USE ALM_TEST;
 SET NOCOUNT ON;
 
-DECLARE @dt date;
+DECLARE @BaseDate date = '20260930';
+DECLARE @FinalDate date = '20261104';
 
-IF OBJECT_ID('tempdb..#wm_done') IS NULL
-BEGIN
+IF (SELECT COUNT(*) FROM #wm_done) <> 6
+    THROW 50001, 'Calculation not completed', 1;
 
-    DROP TABLE IF EXISTS #wm_bal;
-
-    CREATE TABLE #wm_bal (
-        dt_rep date,
-        cli_id bigint,
-        con_id bigint,
-
-        balance_all decimal(28,2),
-        balance_mass decimal(28,2),
-
-        opened decimal(28,2),
-        closing decimal(28,2)
-    );
-
-    CREATE UNIQUE CLUSTERED INDEX IX_wm_bal
-        ON #wm_bal (dt_rep, cli_id, con_id);
-
-    CREATE TABLE #wm_done (
-        dt_rep date PRIMARY KEY
-    );
-
-END;
+DROP TABLE IF EXISTS #wm_clients;
+DROP TABLE IF EXISTS #wm_bridge;
 
 
-SELECT @dt = MIN(CAST(v.dt AS date))
-FROM (VALUES
-    ('20260930'),
-    ('20261007'),
-    ('20261014'),
-    ('20261021'),
-    ('20261028'),
-    ('20261104')
-) v(dt)
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM #wm_done d
-    WHERE d.dt_rep = CAST(v.dt AS date)
-);
+/* 1. Фиксированная когорта клиентов */
+
+SELECT DISTINCT cli_id
+INTO #wm_clients
+
+FROM #wm_bal
+
+WHERE cli_id IS NOT NULL
+  AND (
+      (dt_rep > @BaseDate AND opened > 0)
+      OR
+      (dt_rep < @FinalDate AND closing > 0)
+  );
+
+CREATE UNIQUE CLUSTERED INDEX IX_wm_clients
+ON #wm_clients (cli_id);
 
 
-IF @dt IS NOT NULL
-BEGIN
+/* 2. Остатки и движения по договорам */
 
-    DELETE FROM #wm_bal WHERE dt_rep = @dt;
-
-    ;WITH src AS (
-
-        SELECT
-            v.cli_id,
-            v.con_id,
-            v.dt_open,
-            v.dt_close,
-            CAST(v.OUT_RUB AS decimal(20,2)) AS amt,
-
-            CASE
-                WHEN ISNULL(v.is_floatrate,0) = 0
-
-                 AND v.rate_con IS NOT NULL
-
-                 AND v.termdays BETWEEN 28 AND 1830
-
-                 AND (
-                     v.TSegmentName IS NULL
-                     OR v.TSegmentName <> N'ДЧБО'
-                 )
-
-                 AND (
-                     v.PROD_NAME_res IS NULL
-                     OR v.PROD_NAME_res NOT IN (
-                         N'Классический',
-                         N'Привилегия',
-                         N'Достояние',
-                         N'Достояние без опций',
-                         N'Достояние с пополнением и снятием',
-                         N'Достояние (перем.ст.) без опций',
-                         N'Достояние (перем.ст.) с пополнением и снятием'
-                     )
-                 )
-
-                 AND NOT EXISTS (
-                     SELECT 1
-                     FROM LIQUIDITY.liq.man_FloatContracts fc
-                     WHERE fc.CON_ID = v.CON_ID
-                 )
-
-                    THEN 1 ELSE 0
-            END AS is_mass
-
-        FROM ALM.ALM.vw_balance_rest_all v
-
-        WHERE v.dt_rep = @dt
-          AND v.section_name = N'Срочные'
-          AND v.block_name = N'Привлечение ФЛ'
-          AND v.ap = N'Пассив'
-          AND v.od_flag = 1
-          AND v.cur = '810'
-          AND v.OUT_RUB > 0
-
-    )
-
-    INSERT INTO #wm_bal
+;WITH contract_week AS (
 
     SELECT
-        @dt,
-        cli_id,
-        con_id,
+        v.week_end,
+        s.cli_id,
+        s.con_id,
 
-        /* Все рублевые вклады */
+        CAST(SUM(CASE WHEN v.is_end = 0
+                 THEN s.balance_mass ELSE 0 END)
+             AS decimal(28,2)) AS bal_start,
 
-        SUM(amt),
+        CAST(SUM(CASE WHEN v.is_end = 1
+                 THEN s.balance_mass ELSE 0 END)
+             AS decimal(28,2)) AS bal_end,
 
-        /* Периметр Weekly MASS */
+        CAST(SUM(CASE WHEN v.is_end = 1
+                 THEN s.opened ELSE 0 END)
+             AS decimal(28,2)) AS opened,
 
-        SUM(CASE WHEN is_mass = 1
-                 THEN amt ELSE 0 END),
+        CAST(SUM(CASE WHEN v.is_end = 0
+                 THEN s.closing ELSE 0 END)
+             AS decimal(28,2)) AS closed,
 
-        /* Открытия за предыдущую неделю */
+        CAST(SUM(CASE WHEN v.is_end = 0
+                 THEN s.balance_all ELSE 0 END)
+             AS decimal(28,2)) AS all_start,
 
-        SUM(CASE
-            WHEN is_mass = 1
-             AND dt_open >= DATEADD(day,-6,@dt)
-             AND dt_open < DATEADD(day,1,@dt)
-                THEN amt ELSE 0
-        END),
+        CAST(SUM(CASE WHEN v.is_end = 1
+                 THEN s.balance_all ELSE 0 END)
+             AS decimal(28,2)) AS all_end
 
-        /* Выходы за следующую неделю */
+    FROM #wm_bal s
 
-        SUM(CASE
-            WHEN is_mass = 1
-             AND dt_close >= DATEADD(day,1,@dt)
-             AND dt_close < DATEADD(day,8,@dt)
-                THEN amt ELSE 0
-        END)
+    JOIN #wm_clients c
+        ON c.cli_id = s.cli_id
 
-    FROM src
+    CROSS APPLY (
+        VALUES
+            (s.dt_rep, 1),
+            (DATEADD(day,7,s.dt_rep), 0)
+    ) v(week_end, is_end)
 
-    GROUP BY cli_id, con_id
+    WHERE v.week_end > @BaseDate
+      AND v.week_end <= @FinalDate
 
-    OPTION (MAXDOP 1, RECOMPILE);
+    GROUP BY
+        v.week_end,
+        s.cli_id,
+        s.con_id
 
+),
 
-    IF NOT EXISTS (
-        SELECT 1 FROM #wm_bal WHERE dt_rep = @dt
-    )
-        THROW 50001, 'Balance snapshot not found', 1;
+calc AS (
 
-    INSERT INTO #wm_done VALUES (@dt);
+    SELECT
+        *,
 
-END;
+        bal_end - bal_start AS balance_delta,
 
+        opened - closed AS flow_delta,
+
+        bal_end - bal_start - opened + closed AS residual
+
+    FROM contract_week
+
+)
 
 SELECT
-    COUNT(*) AS days_done,
-    6 AS days_total,
-    MAX(dt_rep) AS last_date
-FROM #wm_done;
+    *,
+
+    CASE
+
+        WHEN residual = 0
+            THEN N'00. Расхождения нет'
+
+        WHEN con_id IS NULL
+            THEN N'01. Не определен CON_ID'
+
+        WHEN closed > 0 AND bal_end > 0
+            THEN N'02. Вклад к выходу сохранился на балансе'
+
+        WHEN bal_start > 0 AND bal_end = 0
+         AND all_end > 0
+            THEN N'03. Вклад вышел из периметра MASS'
+
+        WHEN bal_start > 0 AND bal_end = 0
+            THEN N'04. Вклад выбыл без полного учета в выходах'
+
+        WHEN bal_start = 0 AND bal_end > 0
+         AND all_start > 0
+            THEN N'05. Вклад вошел в периметр MASS'
+
+        WHEN bal_start = 0 AND bal_end > 0
+            THEN N'06. Вклад появился без полного учета в открытиях'
+
+        WHEN bal_start > 0 AND opened > 0
+            THEN N'07. Открытие договора с начальным остатком'
+
+        WHEN bal_start > 0 AND bal_end > 0
+            THEN N'08. Изменение остатка действующего вклада'
+
+        ELSE N'09. Прочие расхождения'
+
+    END AS reason
+
+INTO #wm_bridge
+
+FROM calc
+
+OPTION (MAXDOP 1, RECOMPILE);
+
+
+/* 3. Количество клиентов */
+
+SELECT COUNT_BIG(*) AS clients_count
+FROM #wm_clients;
+
+
+/* 4. Главная сверка по неделям и за весь период */
+
+SELECT
+    CASE WHEN GROUPING(week_end) = 1
+         THEN DATEADD(day,1,@BaseDate)
+         ELSE DATEADD(day,-6,week_end)
+    END AS WeekStart,
+
+    ISNULL(week_end,@FinalDate) AS WeekEnd,
+
+    CASE WHEN GROUPING(week_end) = 1
+         THEN N'ИТОГО'
+         ELSE N'Неделя'
+    END AS period_type,
+
+    CASE WHEN GROUPING(week_end) = 1
+         THEN SUM(CASE WHEN week_end = '20261007'
+                       THEN bal_start ELSE 0 END)
+         ELSE SUM(bal_start)
+    END / 1e9 AS balance_start,
+
+    CASE WHEN GROUPING(week_end) = 1
+         THEN SUM(CASE WHEN week_end = @FinalDate
+                       THEN bal_end ELSE 0 END)
+         ELSE SUM(bal_end)
+    END / 1e9 AS balance_end,
+
+    SUM(opened) / 1e9 AS opened,
+
+    SUM(closed) / 1e9 AS closed,
+
+    SUM(flow_delta) / 1e9 AS weekly_delta,
+
+    SUM(balance_delta) / 1e9 AS actual_delta,
+
+    SUM(residual) / 1e9 AS difference,
+
+    SUM(all_end - all_start) / 1e9 AS all_td_delta
+
+FROM #wm_bridge
+
+GROUP BY GROUPING SETS (
+    (week_end),
+    ()
+)
+
+ORDER BY GROUPING(week_end), week_end
+
+OPTION (MAXDOP 1);
+
+
+/* 5. Причины расхождения */
+
+SELECT
+    reason,
+
+    COUNT_BIG(*) AS contract_week_rows,
+    COUNT(DISTINCT cli_id) AS clients_count,
+
+    SUM(opened) / 1e9 AS opened,
+    SUM(closed) / 1e9 AS closed,
+
+    SUM(balance_delta) / 1e9 AS actual_delta,
+
+    SUM(residual) / 1e9 AS difference,
+
+    SUM(ABS(residual)) / 1e9 AS abs_difference
+
+FROM #wm_bridge
+
+WHERE residual <> 0
+
+GROUP BY reason
+
+ORDER BY ABS(SUM(residual)) DESC
+
+OPTION (MAXDOP 1);
+
+
+/* 6. Конкретные договоры с наибольшим расхождением */
+
+SELECT TOP (100)
+    week_end,
+    cli_id,
+    con_id,
+    reason,
+
+    bal_start,
+    bal_end,
+    opened,
+    closed,
+
+    flow_delta,
+    balance_delta,
+    residual,
+
+    all_start,
+    all_end
+
+FROM #wm_bridge
+
+WHERE residual <> 0
+
+ORDER BY ABS(residual) DESC
+
+OPTION (MAXDOP 1);
