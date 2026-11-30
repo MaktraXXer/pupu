@@ -1,42 +1,32 @@
-SET NOCOUNT ON;
+;WITH early_closed AS (
 
-DECLARE @DateFrom date = '20261001';
-DECLARE @DateTo date = '20261104';
-
-DROP TABLE IF EXISTS #wm_close_check;
-
-;WITH bad AS (
-
-    SELECT
-        week_end,
-        DATEADD(day,-7,week_end) AS base_date,
-        cli_id,
-        con_id,
-        bal_start
-
-    FROM #wm_bridge
-
-    WHERE week_end BETWEEN @DateFrom AND @DateTo
-      AND reason LIKE N'04.%'
+    SELECT *
+    FROM #wm_close_check
+    WHERE reason LIKE N'03.%'
+       OR reason LIKE N'04.%'
 
 ),
 
-snapshot_dates AS (
+attrs AS (
 
     SELECT
-        b.week_end,
-        b.cli_id,
-        b.con_id,
+        e.week_end,
+        e.cli_id,
+        e.con_id,
 
-        MAX(CAST(v.dt_close AS date)) AS close_at_start,
-        MAX(CAST(v.dt_close_plan AS date)) AS close_plan
+        MAX(CAST(v.dt_open AS date)) AS dt_open,
+        MAX(v.PROD_NAME_res) AS PROD_NAME_res,
+        MAX(v.termdays) AS termdays,
+
+        SUM(v.OUT_RUB * v.rate_con)
+            / NULLIF(SUM(v.OUT_RUB), 0) AS rate_con
 
     FROM ALM.ALM.vw_balance_rest_all v
 
-    JOIN bad b
-        ON b.cli_id = v.cli_id
-       AND b.con_id = v.con_id
-       AND b.base_date = v.dt_rep
+    JOIN early_closed e
+        ON e.con_id = v.con_id
+       AND e.cli_id = v.cli_id
+       AND e.base_date = v.dt_rep
 
     WHERE v.dt_rep IN (
         '20260930',
@@ -49,145 +39,54 @@ snapshot_dates AS (
       AND v.section_name = N'Срочные'
       AND v.block_name = N'Привлечение ФЛ'
       AND v.ap = N'Пассив'
-      AND v.cur = '810'
       AND v.od_flag = 1
+      AND v.cur = '810'
+      AND v.OUT_RUB > 0
+      AND v.rate_con IS NOT NULL
+      AND ISNULL(v.is_floatrate, 0) = 0
 
     GROUP BY
-        b.week_end,
-        b.cli_id,
-        b.con_id
-
-),
-
-history_dates AS (
-
-    SELECT
-        b.cli_id,
-        b.con_id,
-
-        MIN(CAST(h.DT_CLOSE AS date)) AS close_history_min,
-        MAX(CAST(h.DT_CLOSE AS date)) AS close_history
-
-    FROM LIQUIDITY.liq.DepositContract_all h
-
-    JOIN (
-        SELECT DISTINCT cli_id, con_id
-        FROM bad
-    ) b
-        ON b.con_id = h.CON_ID
-       AND b.cli_id = h.CLI_ID
-
-    WHERE h.cur = 'RUR'
-      AND h.cli_short_name = N'ФЛ'
-
-    GROUP BY b.cli_id, b.con_id
+        e.week_end,
+        e.cli_id,
+        e.con_id
 
 )
 
 SELECT
-    b.*,
+    e.cli_id,
+    e.con_id,
 
-    s.close_at_start,
-    s.close_plan,
-    h.close_history,
+    a.PROD_NAME_res,
+    a.dt_open,
 
-    CASE
+    e.close_plan AS dt_close_plan,
+    e.close_history AS dt_close_fact,
 
-        WHEN s.close_plan IS NULL
-            THEN N'01. Плановая дата отсутствует'
+    DATEDIFF(day, a.dt_open, e.close_history)
+        AS actual_termdays,
 
-        WHEN h.close_history_min <> h.close_history
-            THEN N'02. Несколько дат закрытия в истории'
+    DATEDIFF(day, e.close_history, e.close_plan)
+        AS days_closed_early,
 
-        WHEN h.close_history > b.base_date
-         AND h.close_history <= b.week_end
-         AND h.close_history < s.close_plan
-         AND s.close_plan > b.week_end
-            THEN N'03. Досрочное закрытие вне плановой недели'
+    a.termdays,
+    a.rate_con,
 
-        WHEN h.close_history > b.base_date
-         AND h.close_history <= b.week_end
-         AND h.close_history < s.close_plan
-            THEN N'04. Досрочное закрытие внутри плановой недели'
+    e.bal_start AS out_rub,
 
-        WHEN s.close_plan > b.base_date
-         AND s.close_plan <= b.week_end
-            THEN N'05. Плановый выход не учтен'
+    e.base_date AS balance_date,
+    e.week_end,
 
-        WHEN s.close_plan <= b.base_date
-            THEN N'06. Плановый срок уже прошел'
+    e.close_at_start AS dt_close_in_balance,
 
-        ELSE N'07. Прочее / закрытие не подтверждено'
+    e.reason
 
-    END AS reason
+FROM early_closed e
 
-INTO #wm_close_check
+LEFT JOIN attrs a
+    ON a.cli_id = e.cli_id
+   AND a.con_id = e.con_id
+   AND a.week_end = e.week_end
 
-FROM bad b
-
-LEFT JOIN snapshot_dates s
-    ON s.cli_id = b.cli_id
-   AND s.con_id = b.con_id
-   AND s.week_end = b.week_end
-
-LEFT JOIN history_dates h
-    ON h.cli_id = b.cli_id
-   AND h.con_id = b.con_id
+ORDER BY e.bal_start DESC
 
 OPTION (MAXDOP 1, RECOMPILE);
-
-
-/* 1. Причины за весь период */
-
-SELECT
-    reason,
-    COUNT_BIG(*) AS contracts_count,
-    COUNT(DISTINCT cli_id) AS clients_count,
-    SUM(bal_start) / 1e9 AS volume
-
-FROM #wm_close_check
-
-GROUP BY reason
-
-ORDER BY SUM(bal_start) DESC;
-
-
-/* 2. Причины по неделям */
-
-SELECT
-    DATEADD(day,-6,week_end) AS WeekStart,
-    week_end AS WeekEnd,
-    reason,
-
-    COUNT_BIG(*) AS contracts_count,
-    COUNT(DISTINCT cli_id) AS clients_count,
-
-    SUM(bal_start) / 1e9 AS volume
-
-FROM #wm_close_check
-
-GROUP BY week_end, reason
-
-ORDER BY week_end, reason;
-
-
-/* 3. Итоговый объем досрочных закрытий */
-
-SELECT
-    COUNT_BIG(*) AS contracts_count,
-
-    COUNT(DISTINCT cli_id) AS clients_count,
-
-    SUM(CASE WHEN reason LIKE N'03.%'
-               OR reason LIKE N'04.%'
-             THEN bal_start ELSE 0 END) / 1e9
-        AS early_closed,
-
-    SUM(bal_start) / 1e9 AS total_missing,
-
-    SUM(CASE WHEN reason NOT LIKE N'03.%'
-              AND reason NOT LIKE N'04.%'
-             THEN bal_start ELSE 0 END) / 1e9
-        AS remaining_unexplained
-
-FROM #wm_close_check;
