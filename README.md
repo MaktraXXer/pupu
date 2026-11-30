@@ -10,16 +10,18 @@ Sub Calculate_All_PF()
     Dim groupName As String
     Dim startL1 As Double
     Dim oldCalc As XlCalculation
+    Dim oldScreen As Boolean
+
+    oldCalc = Application.Calculation
+    oldScreen = Application.ScreenUpdating
+
+    On Error GoTo ErrorHandler
 
     Set ws = ThisWorkbook.Worksheets("Госы две ставки, субсидия 15лет")
     Set tech = ThisWorkbook.Worksheets("Файл с техническим результатом")
 
     params = tech.Range("X1:AC7").Value2
     startL1 = ws.Range("L1").Value2
-
-    oldCalc = Application.Calculation
-
-    On Error GoTo ErrorHandler
 
     Application.ScreenUpdating = False
     Application.Calculation = xlCalculationAutomatic
@@ -29,7 +31,7 @@ Sub Calculate_All_PF()
 
         For i = 1 To 6
 
-            ' Общие параметры
+            ' 1. Подстановка общих параметров
             ws.Range("C2").Value2 = params(1, i)
             ws.Range("D2").Value2 = params(2, i)
 
@@ -37,6 +39,7 @@ Sub Calculate_All_PF()
 
                 ' Не ПФ
                 groupName = "не ПФ"
+
                 ws.Range("H1").Value2 = params(4, i)
                 ws.Range("D5").Value2 = params(6, i)
 
@@ -47,6 +50,7 @@ Sub Calculate_All_PF()
 
                 ' ПФ
                 groupName = "ПФ"
+
                 ws.Range("H1").Value2 = params(5, i)
                 ws.Range("D5").Value2 = params(7, i)
 
@@ -64,37 +68,49 @@ Sub Calculate_All_PF()
             ws.Range("L1").Value2 = startL1
 
             ws.Activate
+
+            ' 2. Полный пересчет Excel ПЕРЕД Solver
             Application.CalculateFull
+
             Do While Application.CalculationState <> xlDone
                 DoEvents
             Loop
 
-            ' Настройка Solver
+            ' 3. Настройка Solver
             Application.Run "Solver.xlam!SolverReset"
 
             Application.Run "Solver.xlam!SolverOk", _
                 "$M$2", 3, 0, "$L$1", 1
 
-            ' Запуск без диалогового окна
+            ' 4. Запуск Solver без диалогового окна
             solverResult = Application.Run( _
                 "Solver.xlam!SolverSolve", True)
 
-            ' Сохраняем найденное решение
+            ' 5. Сохранение найденного решения
             Application.Run "Solver.xlam!SolverFinish", 1
 
-            Application.Calculate
+            ' 6. Полный пересчет Excel ПОСЛЕ Solver
+            Application.CalculateFull
 
-            ' Проверяем результат Solver
+            Do While Application.CalculationState <> xlDone
+                DoEvents
+            Loop
+
+            ' 7. Проверка результата Solver
             If IsError(ws.Range("M2").Value2) Then
                 Err.Raise 1001, , "Ошибка в ячейке M2"
             End If
 
+            If Not IsNumeric(ws.Range("M2").Value2) Then
+                Err.Raise 1002, , "M2 не содержит число"
+            End If
+
             If Abs(ws.Range("M2").Value2) > 0.000001 Then
-                Err.Raise 1002, , _
+                Err.Raise 1003, , _
                     "Solver не смог обнулить M2. Код: " & solverResult
             End If
 
-            ' Переносим только значения R2:R11
+            ' 8. Сохранение результатов только значениями
             tech.Cells(2, destCol).Resize(10, 1).Value2 = _
                 tech.Range("R2:R11").Value2
 
@@ -103,7 +119,7 @@ Sub Calculate_All_PF()
     Next pf
 
     Application.Calculation = oldCalc
-    Application.ScreenUpdating = True
+    Application.ScreenUpdating = oldScreen
     Application.StatusBar = False
 
     tech.Activate
@@ -115,7 +131,7 @@ Sub Calculate_All_PF()
 ErrorHandler:
 
     Application.Calculation = oldCalc
-    Application.ScreenUpdating = True
+    Application.ScreenUpdating = oldScreen
     Application.StatusBar = False
 
     MsgBox "Ошибка: " & Err.Description & vbCrLf & _
