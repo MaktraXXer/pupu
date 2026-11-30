@@ -1,21 +1,21 @@
 USE [ALM_TEST]
 GO
-/****** Object:  UserDefinedFunction [reports].[fn_NewAttractionVolumes_forDimaMASS_Weekly_PQ]    Script Date: 30.11.2026 15:26:13 ******/
+/****** Object:  UserDefinedFunction [reports].[fn_NewAttractionVolumes_forDimaPRIVATE_Weekly_PQ]    Script Date: 30.11.2026 15:26:22 ******/
 SET ANSI_NULLS ON
 GO
 SET QUOTED_IDENTIFIER ON
 GO
-ALTER   FUNCTION [reports].[fn_NewAttractionVolumes_forDimaMASS_Weekly_PQ]
+ALTER   FUNCTION [reports].[fn_NewAttractionVolumes_forDimaPRIVATE_Weekly_PQ]
 (
     @AsOfDate date = NULL,
     @Weeks int = 9,
-    @MergePnsMpl bit = 1,
+    @ExcludeMP bit = 1,
     @Promo15From date = '20261001',
     @ClientBatchSize int = 3000,
     @DataLag int = 0,
     @VerifyFirstWeek bit = 0
 )
-RETURNS @W3_Result TABLE
+RETURNS @PR_Result TABLE
 (
     WeekStart date NULL,
     WeekEnd date NULL,
@@ -32,53 +32,63 @@ BEGIN
     IF @DataLag IS NULL OR @DataLag < 0
        OR @ClientBatchSize IS NULL OR @ClientBatchSize <= 0
        OR @Promo15From IS NULL OR @VerifyFirstWeek IS NULL
-       OR @MergePnsMpl IS NULL
+       OR @ExcludeMP IS NULL
         RETURN;
     SET @AsOfDate = ISNULL(@AsOfDate, CAST(GETDATE() AS date));
     DECLARE @AvailableDate date = DATEADD(day, -@DataLag, @AsOfDate);
     DECLARE @DateTo date =
-       DATEADD(day, -((DATEDIFF(day, '19000103', @AvailableDate) % 7 + 7) % 7), @AvailableDate);
+        DATEADD(day, -((DATEDIFF(day, '19000103', @AvailableDate) % 7 + 7) % 7), @AvailableDate);
     DECLARE @DateFrom date;
     DECLARE @WeekNo int = 1;
     DECLARE @BatchNo int;
     DECLARE @BatchCount int;
-    IF @Weeks IS NULL OR @Weeks NOT BETWEEN 1 AND 20
+    DECLARE @FirstBaseDate date;
+    SELECT @FirstBaseDate = MIN(CAST(start_date AS date))
+    FROM ALM_TEST.alm_history.base_rates WITH (NOLOCK)
+    WHERE [customer segment] = 'private'
+    OPTION (MAXDOP 1);
+    IF @FirstBaseDate IS NULL OR DATEADD(day, -6, @DateTo) < @FirstBaseDate
         RETURN;
+    DECLARE @MaxWeeks int =
+        1 + DATEDIFF(day, @FirstBaseDate, DATEADD(day, -6, @DateTo)) / 7;
+    IF @Weeks IS NOT NULL AND @Weeks <= 0
+        RETURN;
+    IF @Weeks IS NULL OR @Weeks > @MaxWeeks
+        SET @Weeks = @MaxWeeks;
     -- Staged tables; types of source columns are inherited at deployment.
-    DECLARE @W3_Src TABLE
+    DECLARE @PR_Joined TABLE
     (
         CON_ID decimal(18,0) NULL,
         CLI_ID decimal(18,0) NULL,
         OUT_RUB decimal(20,2) NULL,
-        PROD_NAME_res nvarchar(300) COLLATE Cyrillic_General_CI_AS NULL,
         termdays decimal(18,0) NULL,
         rate_con decimal(18,10) NULL,
-        conv nvarchar(100) COLLATE Cyrillic_General_CI_AS NULL,
         dt_open date NULL,
-        is_mp int NULL,
-        special_2m int NULL
+        is_float int NULL,
+        is_promo int NULL,
+        base_rate numeric(24,13) NULL
     );
-    DECLARE @W3_Special TABLE
+    DECLARE @PR_Promo TABLE
     (
         CON_ID decimal(18,0) NOT NULL,
         CLI_ID decimal(18,0) NOT NULL,
         dt_open date NOT NULL,
         PRIMARY KEY CLUSTERED (CLI_ID, dt_open, CON_ID)
     );
-    DECLARE @W3_History TABLE
+    DECLARE @PR_History TABLE
     (
         CLI_ID numeric(19,0) NOT NULL,
         CON_ID numeric(19,0) NOT NULL,
         dt_open date NOT NULL,
         PRIMARY KEY CLUSTERED (CLI_ID, CON_ID)
     );
-    DECLARE @W3_Prior TABLE
+    DECLARE @PR_Prior TABLE
     (
         CLI_ID numeric(19,0) NOT NULL PRIMARY KEY CLUSTERED,
         BatchNo int NOT NULL,
         INDEX IX_PriorBatch NONCLUSTERED (BatchNo, CLI_ID)
     );
-    DECLARE @W3_Open TABLE
+    DECLARE @PR_Open TABLE
     (
         CON_ID decimal(18,0) NOT NULL,
         CLI_ID decimal(18,0) NOT NULL,
@@ -86,14 +96,14 @@ BEGIN
         open_amount decimal(28,6) NULL,
         PRIMARY KEY CLUSTERED (CLI_ID, dt_open, CON_ID)
     );
-    DECLARE @W3_Days TABLE
+    DECLARE @PR_Days TABLE
     (
         CLI_ID decimal(18,0) NOT NULL,
         dt_open date NOT NULL,
         total_open_amount decimal(38,6) NULL,
         PRIMARY KEY CLUSTERED (CLI_ID, dt_open)
     );
-    DECLARE @W3_Windows TABLE
+    DECLARE @PR_Windows TABLE
     (
         CLI_ID decimal(18,0) NOT NULL,
         month_start date NULL,
@@ -101,21 +111,22 @@ BEGIN
         max_open date NULL
     );
     -- Not unique: retain the original join by CON_ID and all status rows.
-    DECLARE @W3_Allocation TABLE
+    DECLARE @PR_Allocation TABLE
     (
         CON_ID decimal(18,0) NOT NULL,
         new_money_status int NULL,
         INDEX IX_Allocation NONCLUSTERED (CON_ID, new_money_status)
     );
-    DECLARE @W3_Agg TABLE
+    DECLARE @PR_Agg TABLE
     (
         bucket_code decimal(18,0) NULL,
         segment_name nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
         is_total tinyint NULL,
         segment_vol decimal(38,2) NULL,
-        weighted_rate_sum decimal(38,10) NULL
+        weighted_rate_sum decimal(38,10) NULL,
+        rate_volume decimal(38,2) NULL
     );
-    DECLARE @W3_Raw TABLE
+    DECLARE @PR_Raw TABLE
     (
         Bucket decimal(18,0) NULL,
         Segment nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
@@ -123,7 +134,7 @@ BEGIN
         SegmentSharePct decimal(18,4) NULL,
         ClientRate decimal(9,6) NULL
     );
-    DECLARE @W3_Mapped TABLE
+    DECLARE @PR_Mapped TABLE
     (
         Bucket decimal(18,0) NULL,
         Segment nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
@@ -131,7 +142,7 @@ BEGIN
         SegmentSharePct decimal(18,4) NULL,
         ClientRate decimal(9,6) NULL
     );
-    DECLARE @W3_Reference TABLE
+    DECLARE @PR_Reference TABLE
     (
         Bucket decimal(18,0) NULL,
         Segment nvarchar(100) COLLATE DATABASE_DEFAULT NULL,
@@ -164,91 +175,173 @@ BEGIN
                 , (N'Надёжныйпроцент')
                 , (N'Могучий')
             ) m(prod_name_res)
+        ),
+        src AS
+        (
+            SELECT
+                  v.CON_ID
+                , v.CLI_ID
+                , v.OUT_RUB
+                , v.termdays
+                , v.rate_con
+                , v.conv
+                , CAST(v.dt_open AS date) AS dt_open
+                , CASE
+                    WHEN ISNULL(v.is_floatrate, 0) = 1
+                      OR v.PROD_NAME_res LIKE
+                         N'Достояние (перем.ст.)%'
+                      OR EXISTS
+                      (
+                          SELECT 1
+                          FROM LIQUIDITY.liq.man_FloatContracts fc
+                              WITH (NOLOCK)
+                          WHERE fc.CON_ID = v.CON_ID
+                      )
+                        THEN 1
+                    ELSE 0
+                  END AS is_float
+                , CASE
+                    WHEN v.dt_open >= @Promo15From
+                     AND v.termdays BETWEEN 45 AND 70
+                     AND ISNULL(v.conv, 'AT_THE_END') = 'AT_THE_END'
+                     AND ABS(v.rate_con - 0.1500) <= 0.0005
+                        THEN 1
+                    ELSE 0
+                  END AS special_15
+                , CASE
+                    WHEN v.termdays BETWEEN 26 AND 44 THEN 31
+                    WHEN v.termdays BETWEEN 45 AND 70 THEN 61
+                    WHEN v.termdays BETWEEN 85 AND 119 THEN 91
+                    WHEN v.termdays BETWEEN 120 AND 140 THEN 122
+                    WHEN v.termdays BETWEEN 141 AND 170 THEN 151
+                    WHEN v.termdays BETWEEN 175 AND 200 THEN 181
+                    WHEN v.termdays BETWEEN 201 AND 230 THEN 212
+                    WHEN v.termdays BETWEEN 231 AND 250 THEN 243
+                    WHEN v.termdays BETWEEN 251 AND 290 THEN 274
+                    WHEN v.termdays BETWEEN 340 AND 405 THEN 367
+                    WHEN v.termdays BETWEEN 540 AND 621 THEN 550
+                    WHEN v.termdays BETWEEN 720 AND 763 THEN 730
+                    WHEN v.termdays BETWEEN 1090 AND 1140 THEN 1100
+                    WHEN v.termdays BETWEEN 1450 AND 1475 THEN 1460
+                    WHEN v.termdays BETWEEN 1795 AND 1830 THEN 1825
+                    ELSE v.termdays
+                  END AS base_term
+            FROM ALM.ALM.vw_balance_rest_all v WITH (NOLOCK)
+            LEFT JOIN mp_list mp
+                ON mp.prod_name_res = v.PROD_NAME_res
+            WHERE v.DT_REP = @DateTo
+              AND v.dt_open >= @DateFrom
+              AND v.dt_open < DATEADD(day, 1, @DateTo)
+              AND v.section_name = N'Срочные'
+              AND v.block_name = N'Привлечение ФЛ'
+              AND v.ap = N'Пассив'
+              AND v.od_flag = 1
+              AND v.cur = '810'
+              AND v.OUT_RUB > 0
+              AND v.termdays BETWEEN 28 AND 1830
+              AND
+              (
+                  v.TSegmentName = N'ДЧБО'
+                  OR v.PROD_NAME_res IN
+                  (
+                      N'Классический',
+                      N'Привилегия',
+                      N'Достояние',
+                      N'Достояние без опций',
+                      N'Достояние с пополнением и снятием',
+                      N'Достояние (перем.ст.) без опций',
+                      N'Достояние (перем.ст.) с пополнением и снятием'
+                  )
+              )
+              AND
+              (
+                  @ExcludeMP = 0
+                  OR mp.prod_name_res IS NULL
+              )
         )
-        INSERT INTO @W3_Src
+        INSERT INTO @PR_Joined
         SELECT
-              v.CON_ID
-            , v.CLI_ID
-            , v.OUT_RUB
-            , v.PROD_NAME_res
-            , v.termdays
-            , v.rate_con
-            , v.conv
-            , CAST(v.dt_open AS date) AS dt_open
+              s.CON_ID
+            , s.CLI_ID
+            , s.OUT_RUB
+            , s.termdays
+            , s.rate_con
+            , s.dt_open
+            , s.is_float
             , CASE
-                WHEN mp.prod_name_res IS NOT NULL THEN 1
-                ELSE 0
-              END AS is_mp
-            , CASE
-                WHEN v.dt_open >= @Promo15From
-                 AND v.termdays BETWEEN 45 AND 70
-                 AND ISNULL(v.conv, 'AT_THE_END') = 'AT_THE_END'
-                 AND ABS(v.rate_con - 0.1500) <= 0.0005
+                WHEN s.special_15 = 1
+                  OR d.term_bucket IS NOT NULL
                     THEN 1
                 ELSE 0
-              END AS special_2m
-        FROM ALM.ALM.vw_balance_rest_all v WITH (NOLOCK)
-        LEFT JOIN mp_list mp
-            ON mp.prod_name_res = v.PROD_NAME_res
-        WHERE v.DT_REP = @DateTo
-          AND v.dt_open >= @DateFrom
-          AND v.dt_open < DATEADD(day, 1, @DateTo)
-          AND v.section_name = N'Срочные'
-          AND v.block_name = N'Привлечение ФЛ'
-          AND v.ap = N'Пассив'
-          AND v.od_flag = 1
-          AND v.cur = '810'
-          AND v.OUT_RUB > 0
-          AND ISNULL(v.is_floatrate, 0) = 0
-          AND v.rate_con IS NOT NULL
-          AND v.termdays BETWEEN 28 AND 1830
-          AND NOT EXISTS
-          (
-              SELECT 1
-              FROM LIQUIDITY.liq.man_FloatContracts fc
-                  WITH (NOLOCK)
-              WHERE fc.CON_ID = v.CON_ID
-          )
-          AND
-          (
-              v.TSegmentName IS NULL
-              OR v.TSegmentName <> N'ДЧБО'
-          )
-          AND
-          (
-              v.PROD_NAME_res IS NULL
-              OR v.PROD_NAME_res NOT IN
+              END AS is_promo
+            , CASE
+                WHEN b.base_rate_raw > 1
+                    THEN b.base_rate_raw / 100.0
+                ELSE b.base_rate_raw
+              END AS base_rate
+        FROM src s
+        OUTER APPLY
+        (
+            SELECT TOP (1)
+                d.term_bucket
+            FROM ALM_TEST.WORK.promo_new_money_rate_dict d
+                WITH (NOLOCK)
+            WHERE s.is_float = 0
+              AND s.dt_open
+                  BETWEEN d.date_from AND d.date_to
+              AND s.termdays
+                  BETWEEN d.term_min AND d.term_max
+              AND d.conv_type =
+                  CASE
+                      WHEN ISNULL(s.conv, 'AT_THE_END') = 'AT_THE_END'
+                          THEN 'AT_THE_END'
+                      ELSE 'NOT_AT_THE_END'
+                  END
+              AND s.OUT_RUB
+                  BETWEEN d.amount_from AND d.amount_to
+              AND ABS(s.rate_con - d.promo_rate) <= 0.0005
+            ORDER BY d.id DESC
+        ) d
+        OUTER APPLY
+        (
+            SELECT TOP (1)
+                TRY_CONVERT(decimal(18,8), b.[rate])
+                    AS base_rate_raw
+            FROM ALM_TEST.alm_history.base_rates b
+                WITH (NOLOCK)
+            WHERE s.is_float = 0
+              AND b.[customer segment] = 'private'
+              AND TRY_CONVERT(int, b.[term]) = s.base_term
+              AND b.[convention] =
+                  CASE
+                      WHEN ISNULL(s.conv, 'AT_THE_END') = 'AT_THE_END'
+                          THEN 'at the end'
+                      ELSE 'every month'
+                  END
+              AND b.start_date <= s.dt_open
+              AND
               (
-                  N'Классический',
-                  N'Привилегия',
-                  N'Достояние',
-                  N'Достояние без опций',
-                  N'Достояние с пополнением и снятием',
-                  N'Достояние (перем.ст.) без опций',
-                  N'Достояние (перем.ст.) с пополнением и снятием'
+                  b.end_date IS NULL
+                  OR b.end_date >= s.dt_open
               )
-          )
+            ORDER BY b.start_date DESC
+        ) b
         OPTION (MAXDOP 1, RECOMPILE);
         -- 2. Promo contracts and client history
-        INSERT INTO @W3_Special
+        INSERT INTO @PR_Promo
         SELECT DISTINCT
               CON_ID
             , CLI_ID
             , dt_open
-        FROM @W3_Src
-        WHERE special_2m = 1
-          AND is_mp = 0
-          AND
-          (
-              PROD_NAME_res IS NULL
-              OR PROD_NAME_res <> N'Активный процент'
-          )
+        FROM @PR_Joined
+        WHERE is_float = 0
+          AND is_promo = 1
           AND CLI_ID IS NOT NULL
           AND CON_ID IS NOT NULL
         OPTION (MAXDOP 1, RECOMPILE);
-        IF EXISTS (SELECT 1 FROM @W3_Special)
+        IF EXISTS (SELECT 1 FROM @PR_Promo)
         BEGIN
-            INSERT INTO @W3_History
+            INSERT INTO @PR_History
             SELECT
                   h.CLI_ID
                 , h.CON_ID
@@ -258,9 +351,9 @@ BEGIN
             INNER JOIN
             (
                 SELECT DISTINCT CLI_ID
-                FROM @W3_Special
-            ) sc
-                ON sc.CLI_ID = h.CLI_ID
+                FROM @PR_Promo
+            ) pc
+                ON pc.CLI_ID = h.CLI_ID
             WHERE h.DT_OPEN IS NOT NULL
               AND h.DT_OPEN < DATEADD(day, 1, @DateTo)
               AND h.CON_ID IS NOT NULL
@@ -282,7 +375,7 @@ BEGIN
             GROUP BY h.CLI_ID, h.CON_ID
             OPTION (MAXDOP 1, RECOMPILE);
         END;
-        INSERT INTO @W3_Prior
+        INSERT INTO @PR_Prior
         SELECT
               CLI_ID
             , CAST(
@@ -290,54 +383,54 @@ BEGIN
                 / @ClientBatchSize + 1
                 AS int
               ) AS BatchNo
-        FROM @W3_History
+        FROM @PR_History
         WHERE dt_open < @DateFrom
         GROUP BY CLI_ID
         OPTION (MAXDOP 1, RECOMPILE);
-        SELECT @BatchCount = ISNULL(MAX(BatchNo), 0) FROM @W3_Prior;
+        SELECT @BatchCount = ISNULL(MAX(BatchNo), 0) FROM @PR_Prior;
         SET @BatchNo = 1;
         -- 3. Historical balances by batches
         WHILE @BatchNo <= @BatchCount
         BEGIN
-            INSERT INTO @W3_Open
+            INSERT INTO @PR_Open
             SELECT
-                  s.CON_ID
-                , s.CLI_ID
-                , s.dt_open
+                  p.CON_ID
+                , p.CLI_ID
+                , p.dt_open
                 , CAST(
-                    ISNULL(b.open_balance, 0)
+                    ISNULL(s.open_balance, 0)
                     AS decimal(28,6)
                   ) AS open_amount
-            FROM @W3_Special s
-            INNER JOIN @W3_Prior p
-                ON p.CLI_ID = s.CLI_ID
-               AND p.BatchNo = @BatchNo
+            FROM @PR_Promo p
+            INNER JOIN @PR_Prior pc
+                ON pc.CLI_ID = p.CLI_ID
+               AND pc.BatchNo = @BatchNo
             OUTER APPLY
             (
                 SELECT
-                    SUM(CAST(b.OUT_RUB AS decimal(28,6)))
+                    SUM(CAST(s.OUT_RUB AS decimal(28,6)))
                         AS open_balance
-                FROM LIQUIDITY.liq.DepositContract_Saldo b
+                FROM LIQUIDITY.liq.DepositContract_Saldo s
                     WITH (NOLOCK)
-                WHERE b.CON_ID = s.CON_ID
-                  AND b.DT_FROM < DATEADD(day, 1, s.dt_open)
+                WHERE s.CON_ID = p.CON_ID
+                  AND s.DT_FROM < DATEADD(day, 1, p.dt_open)
                   AND
                   (
-                      b.DT_TO IS NULL
-                      OR b.DT_TO >= s.dt_open
+                      s.DT_TO IS NULL
+                      OR s.DT_TO >= p.dt_open
                   )
-                 AND b.OUT_RUB IS NOT NULL
-            ) b
+                  AND s.OUT_RUB IS NOT NULL
+            ) s
             OPTION (MAXDOP 1, RECOMPILE);
-            INSERT INTO @W3_Days
+            INSERT INTO @PR_Days
             SELECT
                   CLI_ID
                 , dt_open
                 , SUM(open_amount) AS total_open_amount
-            FROM @W3_Open
+            FROM @PR_Open
             GROUP BY CLI_ID, dt_open
             OPTION (MAXDOP 1, RECOMPILE);
-            INSERT INTO @W3_Windows
+            INSERT INTO @PR_Windows
             SELECT
                   CLI_ID
                 , DATEFROMPARTS(
@@ -346,15 +439,15 @@ BEGIN
                       1
                   ) AS month_start
                 , DATEADD(
-                      month, -1,
+                     month, -1,
                       DATEFROMPARTS(
-                         YEAR(dt_open),
+                          YEAR(dt_open),
                           MONTH(dt_open),
                           1
                       )
                   ) AS prev_start
                 , MAX(dt_open) AS max_open
-            FROM @W3_Days
+            FROM @PR_Days
             GROUP BY
                   CLI_ID
                 , YEAR(dt_open)
@@ -371,8 +464,8 @@ BEGIN
                         AS out_rub
                     , bounds.effective_from
                     , bounds.effective_to
-                FROM @W3_Windows w
-                INNER JOIN @W3_History h
+                FROM @PR_Windows w
+                INNER JOIN @PR_History h
                     ON h.CLI_ID = w.CLI_ID
                    AND h.dt_open <= w.max_open
                 INNER JOIN LIQUIDITY.liq.DepositContract_Saldo s
@@ -434,7 +527,7 @@ BEGIN
                         END,
                         -s.out_rub
                     )
-                ) e(event_date, delta)
+               ) e(event_date, delta)
                 WHERE e.event_date IS NOT NULL
                 UNION ALL
                 SELECT
@@ -442,14 +535,14 @@ BEGIN
                     , month_start
                     , prev_start
                     , CAST(0 AS decimal(28,6))
-                FROM @W3_Windows
+                FROM @PR_Windows
                 UNION ALL
                 SELECT
                       CLI_ID
                     , month_start
                     , month_start
                     , CAST(0 AS decimal(28,6))
-                FROM @W3_Windows
+                FROM @PR_Windows
                 UNION ALL
                 SELECT
                       CLI_ID
@@ -460,7 +553,7 @@ BEGIN
                       )
                     , dt_open
                     , CAST(0 AS decimal(28,6))
-                FROM @W3_Days
+                FROM @PR_Days
             ),
             event_agg AS
             (
@@ -533,7 +626,7 @@ BEGIN
                             THEN ISNULL(t.prev_month_peak, 0)
                         ELSE ISNULL(t.current_month_peak_before, 0)
                       END AS comparison_peak
-                FROM @W3_Days d
+                FROM @PR_Days d
                 LEFT JOIN timeline_stats t
                     ON t.CLI_ID = d.CLI_ID
                    AND t.month_start = DATEFROMPARTS(
@@ -560,11 +653,11 @@ BEGIN
                       END AS new_money_budget
                 FROM day_balances
             )
-            INSERT INTO @W3_Allocation
+            INSERT INTO @PR_Allocation
             SELECT
-                  s.CON_ID
+                  p.CON_ID
                 , CASE
-                    WHEN s.open_amount <= 0
+                    WHEN p.open_amount <= 0
                       OR d.total_open_amount <= 0
                         THEN 0
                     WHEN d.new_money_budget
@@ -574,178 +667,68 @@ BEGIN
                         THEN 1
                     ELSE 0
                   END AS new_money_status
-            FROM @W3_Open s
+            FROM @PR_Open p
             INNER JOIN day_budget d
-                ON d.CLI_ID = s.CLI_ID
-              AND d.dt_open = s.dt_open
+                ON d.CLI_ID = p.CLI_ID
+               AND d.dt_open = p.dt_open
             OPTION (MAXDOP 1, RECOMPILE);
-            DELETE FROM @W3_Open;
-            DELETE FROM @W3_Days;
-            DELETE FROM @W3_Windows;
+            DELETE FROM @PR_Open;
+            DELETE FROM @PR_Days;
+            DELETE FROM @PR_Windows;
             SET @BatchNo = @BatchNo + 1;
         END;
-        DELETE FROM @W3_History;
-        DELETE FROM @W3_Special;
+        DELETE FROM @PR_History;
+        DELETE FROM @PR_Promo;
         -- 4. Classify and reproduce original bucket-level rounding
-        ;WITH joined AS
+        ;WITH classified AS
         (
             SELECT
-                  s.*
-                , d.dict_match
-                , a.[Нов]
-                , a.[НДП]
-                , a.[НДМ]
-                , a.[Мпл]
-                , a.[Пнс]
-                , a.[От1]
-                , a.[Пк2]
+                  j.OUT_RUB
+                , j.rate_con
                 , CASE
-                    WHEN s.special_2m = 1
-                     AND s.CLI_ID IS NOT NULL
-                     AND p.CLI_ID IS NULL
-                        THEN 1
-                    ELSE 0
-                  END AS is_new_client
-                , ISNULL(sa.new_money_status, 0)
-                    AS special_new_money_status
-            FROM @W3_Src s
-            LEFT JOIN @W3_Prior p
-                ON p.CLI_ID = s.CLI_ID
-            LEFT JOIN @W3_Allocation sa
-                ON sa.CON_ID = s.CON_ID
-            OUTER APPLY
-            (
-                SELECT TOP (1)
-                      a.[Нов]
-                    , a.[НДП]
-                    , a.[НДМ]
-                    , a.[Мпл]
-                    , a.[Пнс]
-                    , a.[От1]
-                    , a.[Пк2]
-                FROM ALM.ehd.attr_DepoFLConditions a
-                    WITH (NOLOCK)
-                WHERE a.CON_ID = s.CON_ID
-                  AND s.is_mp = 0
-                ORDER BY
-                      a.DT_UPDATE DESC
-                    , a.loaddate DESC
-            ) a
-            OUTER APPLY
-            (
-                SELECT TOP (1)
-                    1 AS dict_match
-                FROM ALM_TEST.WORK.promo_new_money_rate_dict d
-                    WITH (NOLOCK)
-                WHERE s.is_mp = 0
-                  AND s.dt_open
-                      BETWEEN d.date_from AND d.date_to
-                  AND s.termdays
-                      BETWEEN d.term_min AND d.term_max
-                  AND d.conv_type =
-                      CASE
-                          WHEN ISNULL(s.conv, 'AT_THE_END')
-                               = 'AT_THE_END'
-                              THEN 'AT_THE_END'
-                          ELSE 'NOT_AT_THE_END'
-                      END
-                  AND s.OUT_RUB
-                      BETWEEN d.amount_from AND d.amount_to
-                  AND ABS(s.rate_con - d.promo_rate) <= 0.0005
-            ) d
-        ),
-        matched AS
-        (
-            SELECT
-                  j.*
-                , CASE
-                    WHEN ISNULL(TRY_CAST(j.[Нов] AS int), 0) = 1
-                        THEN 1
-                    ELSE 0
-                  END AS is_nov
-                , CASE
-                    WHEN ISNULL(TRY_CAST(j.[НДП] AS int), 0) = 1
-                      OR ISNULL(TRY_CAST(j.[НДМ] AS int), 0) = 1
-                        THEN 1
-                    ELSE 0
-                  END AS is_ndp_ndm
-                , CASE
-                    WHEN ISNULL(TRY_CAST(j.[Пнс] AS int), 0) = 1
-                      OR ISNULL(TRY_CAST(j.[Мпл] AS int), 0) = 1
-                        THEN 1
-                    ELSE 0
-                  END AS is_pns_mpl
-                , CASE
-                    WHEN ISNULL(TRY_CAST(j.[От1] AS int), 0) = 1
-                      OR ISNULL(TRY_CAST(j.[Пк2] AS int), 0) = 1
-                        THEN 1
-                    ELSE 0
-                  END AS retention
-            FROM joined j
-        ),
-        classified AS
-        (
-            SELECT
-                  m.OUT_RUB
-                , m.rate_con
-                , CASE
-                    WHEN m.is_mp = 1
-                        THEN N'Маркетплейсы'
-                    WHEN m.PROD_NAME_res = N'Активный процент'
-                        THEN N'Активный процент'
-                    WHEN m.special_2m = 1
-                     AND m.is_new_client = 1
+                    WHEN j.is_float = 1
+                        THEN N'Плавающая ставка'
+                    WHEN j.is_promo = 1
+                     AND j.CLI_ID IS NOT NULL
+                     AND pc.CLI_ID IS NULL
                         THEN N'Новые клиенты'
-                    WHEN m.special_2m = 1
-                     AND m.special_new_money_status = 2
+                    WHEN j.is_promo = 1
+                     AND a.new_money_status = 2
                         THEN N'Новые деньги'
-                    WHEN m.special_2m = 1
-                     AND m.special_new_money_status = 1
+                    WHEN j.is_promo = 1
+                     AND a.new_money_status = 1
                         THEN N'Частично новые деньги'
-                   WHEN m.special_2m = 1
-                        THEN N'Другие вклады со ставкой новых денег'
-                    WHEN m.retention = 1
-                        THEN N'Автоматический механизм удержания'
-                    WHEN m.is_nov = 1
-                     AND m.dict_match = 1
-                     AND m.is_pns_mpl = 0
-                        THEN N'Новые клиенты'
-                    WHEN m.is_ndp_ndm = 1
-                     AND m.dict_match = 1
-                    AND m.is_pns_mpl = 0
-                        THEN N'Новые деньги'
-                    WHEN (m.is_nov = 1 OR m.is_ndp_ndm = 1)
-                     AND m.dict_match IS NULL
-                     AND m.is_pns_mpl = 0
-                        THEN N'Новые деньги без справочника'
-                    WHEN m.dict_match = 1
-                     AND m.is_pns_mpl = 0
-                        THEN N'Другие вклады со ставкой новых денег'
-                    WHEN m.is_pns_mpl = 1
-                        THEN N'Вклады ПНС и МПЛ'
-                    ELSE N'Остальные вклады'
+                    WHEN j.is_promo = 1
+                        THEN N'Промоставка на действующие деньги'
+                    WHEN j.rate_con > j.base_rate + 0.0000005
+                        THEN N'Выше базовой ставки'
+                    ELSE N'Базовая ставка или ниже'
                   END AS segment_name
                 , CASE
-                    WHEN m.termdays BETWEEN 26 AND 44 THEN 31
-                    WHEN m.termdays BETWEEN 45 AND 70 THEN 61
-                    WHEN m.termdays BETWEEN 85 AND 119 THEN 91
-                    WHEN m.termdays BETWEEN 120 AND 140 THEN 124
-                    WHEN m.termdays BETWEEN 141 AND 170 THEN 151
-                    WHEN m.termdays BETWEEN 175 AND 200 THEN 181
-                    WHEN m.termdays BETWEEN 201 AND 230 THEN 212
-                    WHEN m.termdays BETWEEN 231 AND 250 THEN 243
-                    WHEN m.termdays BETWEEN 251 AND 290 THEN 274
-                    WHEN m.termdays BETWEEN 340 AND 405 THEN 365
-                    WHEN m.termdays BETWEEN 540 AND 621 THEN 550
-                    WHEN m.termdays BETWEEN 720 AND 763 THEN 750
-                    WHEN m.termdays BETWEEN 1090 AND 1140 THEN 1100
-                    WHEN m.termdays BETWEEN 1450 AND 1475 THEN 1460
-                    WHEN m.termdays BETWEEN 1795 AND 1830 THEN 1825
-                    ELSE m.termdays
+                    WHEN j.termdays BETWEEN 26 AND 44 THEN 31
+                    WHEN j.termdays BETWEEN 45 AND 70 THEN 61
+                    WHEN j.termdays BETWEEN 85 AND 119 THEN 91
+                    WHEN j.termdays BETWEEN 120 AND 140 THEN 124
+                    WHEN j.termdays BETWEEN 141 AND 170 THEN 151
+                    WHEN j.termdays BETWEEN 175 AND 200 THEN 181
+                    WHEN j.termdays BETWEEN 201 AND 230 THEN 212
+                    WHEN j.termdays BETWEEN 231 AND 250 THEN 243
+                    WHEN j.termdays BETWEEN 251 AND 290 THEN 274
+                    WHEN j.termdays BETWEEN 340 AND 405 THEN 365
+                    WHEN j.termdays BETWEEN 540 AND 621 THEN 550
+                    WHEN j.termdays BETWEEN 720 AND 763 THEN 750
+                    WHEN j.termdays BETWEEN 1090 AND 1140 THEN 1100
+                    WHEN j.termdays BETWEEN 1450 AND 1475 THEN 1460
+                    WHEN j.termdays BETWEEN 1795 AND 1830 THEN 1825
+                    ELSE j.termdays
                   END AS bucket_code
-            FROM matched m
+            FROM @PR_Joined j
+            LEFT JOIN @PR_Prior pc
+                ON pc.CLI_ID = j.CLI_ID
+            LEFT JOIN @PR_Allocation a
+                ON a.CON_ID = j.CON_ID
         )
-        INSERT INTO @W3_Agg
+        INSERT INTO @PR_Agg
         SELECT
               bucket_code
             , CASE
@@ -757,9 +740,19 @@ BEGIN
             , SUM(CAST(OUT_RUB AS decimal(24,2)))
                 AS segment_vol
             , SUM(
-                CAST(OUT_RUB AS decimal(24,2))
-                * CAST(rate_con AS decimal(12,8))
+                CASE
+                    WHEN rate_con IS NOT NULL
+                        THEN CAST(OUT_RUB AS decimal(24,2))
+                           * CAST(rate_con AS decimal(12,8))
+                END
               ) AS weighted_rate_sum
+            , SUM(
+                CASE
+                    WHEN rate_con IS NOT NULL
+                        THEN CAST(OUT_RUB AS decimal(24,2))
+                    ELSE 0
+                END
+              ) AS rate_volume
         FROM classified
         GROUP BY GROUPING SETS
         (
@@ -767,11 +760,11 @@ BEGIN
             , (bucket_code)
         )
         OPTION (MAXDOP 1, RECOMPILE);
-        DELETE FROM @W3_Src;
-        DELETE FROM @W3_Prior;
-        DELETE FROM @W3_Allocation;
-        INSERT INTO @W3_Raw
-       SELECT
+        DELETE FROM @PR_Joined;
+        DELETE FROM @PR_Prior;
+        DELETE FROM @PR_Allocation;
+        INSERT INTO @PR_Raw
+        SELECT
               a.bucket_code AS Bucket
             , a.segment_name AS Segment
             , CAST(
@@ -785,21 +778,22 @@ BEGIN
               ) AS SegmentSharePct
             , CAST(
                 a.weighted_rate_sum
-                / NULLIF(a.segment_vol, 0)
+               / NULLIF(a.rate_volume, 0)
                 AS decimal(9,6)
               ) AS ClientRate
-        FROM @W3_Agg a
+        FROM @PR_Agg a
         CROSS JOIN
         (
             SELECT SUM(segment_vol) AS grand_total
-            FROM @W3_Agg
+            FROM @PR_Agg
             WHERE is_total = 0
-        ) t;
-        DELETE FROM @W3_Agg;
+        ) t
+        OPTION (MAXDOP 1, RECOMPILE);
+        DELETE FROM @PR_Agg;
         -- 5. Optional comparison; off by default.
         IF @VerifyFirstWeek = 1 AND @WeekNo = 1 AND @DateFrom >= @Promo15From
         BEGIN
-            INSERT INTO @W3_Reference
+            INSERT INTO @PR_Reference
             SELECT
                   Bucket
                 , Segment
@@ -807,55 +801,48 @@ BEGIN
                 , SegmentSharePct
                 , ClientRate
             FROM ALM_TEST.reports.
-                [fn_NewAttractionVolumes_forDimaMASS_v1.6]
+                [fn_NewAttractionVolumes_forDimaPRIVATE_v1]
             (
                   @DateTo
                 , @DateFrom
                 , @DateTo
-                , 0
+                , @ExcludeMP
             )
             OPTION (MAXDOP 1, RECOMPILE);
-            IF EXISTS (SELECT * FROM @W3_Raw EXCEPT SELECT * FROM @W3_Reference)
-            OR EXISTS (SELECT * FROM @W3_Reference EXCEPT SELECT * FROM @W3_Raw)
+            IF EXISTS (SELECT * FROM @PR_Raw EXCEPT SELECT * FROM @PR_Reference)
+            OR EXISTS (SELECT * FROM @PR_Reference EXCEPT SELECT * FROM @PR_Raw)
             BEGIN
-                DELETE FROM @W3_Result;
+                DELETE FROM @PR_Result;
                 RETURN;
             END;
-            DELETE FROM @W3_Reference;
+            DELETE FROM @PR_Reference;
         END;
         -- 6. Original report mapping, then weekly aggregation
         ;WITH mapped AS
         (
             SELECT
-                Bucket,
-                CASE
-                    WHEN Segment = N'Остальные вклады'
+                  Bucket
+                , CASE
+                    WHEN Segment = N'Базовая ставка или ниже'
                         THEN N'Базовая ставка'
-                    WHEN Segment IN
-                    (
-                        N'Автоматический механизм удержания',
-                        N'Другие вклады со ставкой новых денег',
-                        N'Новые деньги без справочника'
-                    )
+                    WHEN Segment = N'Выше базовой ставки'
+                        THEN N'Индивидуальные согласования'
+                    WHEN Segment = N'Промоставка на действующие деньги'
                         THEN N'Удержание'
                     WHEN Segment IN
                     (
-                        N'Частично новые деньги',
-                        N'Новые деньги'
+                        N'Новые деньги',
+                        N'Частично новые деньги'
                     )
                         THEN N'Новые деньги'
-                    WHEN Segment = N'Вклады ПНС и МПЛ' AND @MergePnsMpl = 1
-                        THEN N'Базовая ставка'
-                    WHEN Segment = N'Вклады ПНС и МПЛ'
-                        THEN N'Пенсионеры и Маркетплейсы'
                     ELSE Segment
-                END AS Segment,
-                SegmentVolume,
-                SegmentSharePct,
-                ClientRate
-            FROM @W3_Raw
+                  END AS Segment
+                , SegmentVolume
+                , SegmentSharePct
+                , ClientRate
+            FROM @PR_Raw
         )
-        INSERT INTO @W3_Mapped
+        INSERT INTO @PR_Mapped
         SELECT
               Bucket
             , Segment
@@ -880,7 +867,7 @@ BEGIN
         FROM mapped
         GROUP BY Bucket, Segment
         OPTION (MAXDOP 1, RECOMPILE);
-        INSERT INTO @W3_Result
+        INSERT INTO @PR_Result
         SELECT
               @DateFrom
             , @DateTo
@@ -895,7 +882,9 @@ BEGIN
               )
             , CAST(
                 CAST(
-                    SUM(SegmentVolume * ClientRate)
+                    COALESCE(
+                        SUM(SegmentVolume * ClientRate), 0
+                    )
                     AS decimal(30,12)
                 )
                 / NULLIF(
@@ -915,11 +904,11 @@ BEGIN
                 )
                 AS decimal(12,2)
               )
-        FROM @W3_Mapped
+        FROM @PR_Mapped
         GROUP BY Segment
         OPTION (MAXDOP 1, RECOMPILE);
-        DELETE FROM @W3_Raw;
-        DELETE FROM @W3_Mapped;
+        DELETE FROM @PR_Raw;
+        DELETE FROM @PR_Mapped;
         -- 7. Scheduled maturities: independent of the new-attraction totals.
         -- Snapshot: previous Wednesday, DT_CLOSE within the reporting week.
         -- Use the same portfolio filters and reporting buckets as above.
@@ -982,25 +971,11 @@ BEGIN
               AND v.od_flag = 1
               AND v.cur = '810'
               AND v.OUT_RUB > 0
-              AND ISNULL(v.is_floatrate, 0) = 0
-              AND v.rate_con IS NOT NULL
               AND v.termdays BETWEEN 28 AND 1830
-              AND NOT EXISTS
-              (
-                  SELECT 1
-                  FROM LIQUIDITY.liq.man_FloatContracts fc
-                      WITH (NOLOCK)
-                  WHERE fc.CON_ID = v.CON_ID
-              )
               AND
               (
-                  v.TSegmentName IS NULL
-                  OR v.TSegmentName <> N'ДЧБО'
-              )
-              AND
-              (
-                  v.PROD_NAME_res IS NULL
-                  OR v.PROD_NAME_res NOT IN
+                  v.TSegmentName = N'ДЧБО'
+                  OR v.PROD_NAME_res IN
                   (
                       N'Классический',
                       N'Привилегия',
@@ -1011,6 +986,11 @@ BEGIN
                       N'Достояние (перем.ст.) с пополнением и снятием'
                   )
               )
+              AND
+              (
+                  @ExcludeMP = 0
+                  OR mp.prod_name_res IS NULL
+              )
         ),
         closing_agg AS
         (
@@ -1018,6 +998,7 @@ BEGIN
                   Bucket
                 , SUM(OUT_RUB) AS segment_vol
                 , SUM(OUT_RUB * rate_con) AS weighted_rate_sum
+                , SUM(CASE WHEN rate_con IS NOT NULL THEN OUT_RUB ELSE 0 END) AS rate_volume
             FROM closing_src
             GROUP BY Bucket
         ),
@@ -1027,11 +1008,11 @@ BEGIN
                   Bucket
                 , CAST(segment_vol / 1000000000.0 AS decimal(18,6))
                     AS SegmentVolume
-                , CAST(weighted_rate_sum / NULLIF(segment_vol, 0)
+                , CAST(weighted_rate_sum / NULLIF(rate_volume, 0)
                     AS decimal(9,6)) AS ClientRate
             FROM closing_agg
         )
-        INSERT INTO @W3_Result
+        INSERT INTO @PR_Result
         (
             WeekStart, WeekEnd, Segment, SegmentVolume,
             SegmentSharePct, ClientRate, WeightedTerm
@@ -1043,7 +1024,7 @@ BEGIN
             , CAST(ISNULL(SUM(SegmentVolume), 0) AS decimal(18,6))
             , CAST(NULL AS decimal(18,4))
             , CAST(
-                CAST(SUM(SegmentVolume * ClientRate) AS decimal(30,12))
+                CAST(COALESCE(SUM(SegmentVolume * ClientRate), 0) AS decimal(30,12))
                 / NULLIF(CAST(SUM(SegmentVolume) AS decimal(28,6)), 0)
                 AS decimal(9,6)
               )
