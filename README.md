@@ -14,8 +14,6 @@ BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
-    /* 1. Диапазоны дат */
-
     IF @DateTo IS NULL
         SET @DateTo = DATEADD(day,-2,CAST(GETDATE() AS date));
 
@@ -23,14 +21,11 @@ BEGIN
     DECLARE @DateFromWide date = DATEADD(day,-2,@DateFrom);
     DECLARE @DateToWide   date = DATEADD(day, 2,@DateTo);
 
+    DROP TABLE IF EXISTS #bal;
 
-    /* 2. Баланс и ставки LIQUIDITY */
-
-    IF OBJECT_ID('tempdb..#bal') IS NOT NULL
-        DROP TABLE #bal;
+    /* 1. Баланс и признаки счетов */
 
     ;WITH src AS (
-
         SELECT
             t.dt_rep,
             t.dt_open,
@@ -48,11 +43,21 @@ BEGIN
                 ELSE 0
             END AS is_ultra,
 
-            /* Открытие в текущем или предыдущем месяце */
+            /* Новая логика с учетом конца месяца */
 
             CASE
-                WHEN t.dt_open >= DATEADD(day,1,EOMONTH(t.dt_rep,-2))
-                 AND t.dt_open < DATEADD(day,1,t.dt_rep)
+                WHEN t.dt_open >= DATEADD(
+                    day, 1,
+                    EOMONTH(
+                        t.dt_rep,
+                        CASE
+                            WHEN CAST(t.dt_rep AS date) = EOMONTH(t.dt_rep)
+                                THEN -1
+                            ELSE -2
+                        END
+                    )
+                )
+                AND t.dt_open < DATEADD(day,1,t.dt_rep)
                     THEN 1
                 ELSE 0
             END AS is_recent,
@@ -71,7 +76,6 @@ BEGIN
           AND t.od_flag = 1
           AND t.cur = '810'
           AND t.out_rub IS NOT NULL
-
     )
 
     SELECT
@@ -90,30 +94,23 @@ BEGIN
     FROM src s
 
     OUTER APPLY (
-
         SELECT TOP (1)
             r.rate
-
         FROM LIQUIDITY.liq.DepositContract_Rate r
-
         WHERE r.con_id = s.con_id
           AND s.eff_dt BETWEEN r.dt_from AND r.dt_to
-
         ORDER BY
             r.dt_from DESC,
             r.dt_to DESC
-
     ) dcr;
-
 
     CREATE CLUSTERED INDEX IX_bal
         ON #bal (con_id, dt_rep);
 
 
-    /* 3. Определение ставки */
+    /* 2. Определение ставки */
 
     ;WITH bal_pos AS (
-
         SELECT
             *,
 
@@ -132,23 +129,18 @@ BEGIN
         FROM #bal
 
         WHERE dt_rep BETWEEN @DateFrom AND @DateTo
-
     ),
 
     rate_calc AS (
-
         SELECT
             *,
 
             CAST(
-
                 CASE
 
-                    /* НОВАЯ ЛОГИКА:
-                       обычные НС текущего и прошлого месяца */
+                    /* Новая логика для обычных НС */
 
                     WHEN is_ultra = 0 AND is_recent = 1 THEN
-
                         CASE
                             WHEN rate_liq IS NULL
                                 THEN rate_balance
@@ -163,14 +155,12 @@ BEGIN
                         END
 
 
-                    /* СТАРАЯ ЛОГИКА:
-                       все остальные НС и Ультра */
+                    /* Первоначальная логика */
 
                     WHEN rate_liq IS NULL THEN
-
                         CASE
                             WHEN rate_balance < 0
-                                THEN COALESCE(rate_pos, rate_balance)
+                                THEN COALESCE(rate_pos,rate_balance)
                             ELSE rate_balance
                         END
 
@@ -180,7 +170,7 @@ BEGIN
 
                     WHEN rate_liq < 0
                      AND rate_balance < 0
-                        THEN COALESCE(rate_pos, rate_balance)
+                        THEN COALESCE(rate_pos,rate_balance)
 
                     WHEN rate_liq >= 0
                      AND rate_balance >= 0
@@ -193,18 +183,15 @@ BEGIN
                     ELSE rate_liq
 
                 END
-
             AS decimal(9,4)) AS rate_use
 
         FROM bal_pos
-
     ),
 
 
-    /* 4. Портфель */
+    /* 3. Портфель */
 
     aggr_all AS (
-
         SELECT
             dt_rep,
             SUM(out_rub) AS out_rub_total,
@@ -216,14 +203,12 @@ BEGIN
         FROM rate_calc
 
         GROUP BY dt_rep
-
     ),
 
 
-    /* Новые счета */
+    /* 4. Новые счета */
 
     aggr_new AS (
-
         SELECT
             dt_rep,
             SUM(out_rub) AS out_rub_total,
@@ -237,49 +222,36 @@ BEGIN
         WHERE dt_open = dt_rep
 
         GROUP BY dt_rep
-
     ),
 
 
-    /* Каркас дат и категорий */
+    /* 5. Каркас дат */
 
     cal AS (
-
         SELECT TOP (DATEDIFF(day,@DateFrom,@DateTo)+1)
-
             DATEADD(
                 day,
                 ROW_NUMBER() OVER (ORDER BY (SELECT 0))-1,
                 @DateFrom
             ) AS dt_rep
-
         FROM master..spt_values
-
     ),
 
     scopes AS (
-
         SELECT N'портфель' AS data_scope
-
         UNION ALL
-
         SELECT N'новые'
-
     ),
 
     frame AS (
-
         SELECT
             c.dt_rep,
             s.data_scope
-
         FROM cal c
         CROSS JOIN scopes s
-
     ),
 
     src_merge AS (
-
         SELECT
             f.dt_rep,
             f.data_scope,
@@ -307,11 +279,10 @@ BEGIN
         LEFT JOIN aggr_new n
             ON n.dt_rep = f.dt_rep
            AND f.data_scope = N'новые'
-
     )
 
 
-    /* 5. Запись результата */
+    /* 6. Запись результата */
 
     MERGE mail.balance_metrics_savings AS tgt
 
