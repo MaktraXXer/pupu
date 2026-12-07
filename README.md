@@ -1,38 +1,23 @@
 Option Explicit
 
-Sub calc_matrix_with_montecarlo_fast_persist_v3_minfix()
+Sub monte_carlo_fast_safe_optimized_v4()
 
-    Dim wsG As Worksheet, wsUp As Worksheet
+    Dim ws As Worksheet
 
-    Set wsG = Worksheets("График погашения")
-    Set wsUp = Worksheets("MC uprfront")
+    Set ws = Worksheets("График погашения")
 
-    Dim min_row As Long, max_row As Long
-    Dim min_col As Long, max_col As Long
+    Dim startIdx As Long, endIdx As Long, n As Long
 
-    min_row = CLng(wsG.Range("M5").Value2)
-    max_row = CLng(wsG.Range("M6").Value2)
-    min_col = CLng(wsG.Range("M7").Value2)
-    max_col = CLng(wsG.Range("M8").Value2)
+    startIdx = CLng(ws.Range("S5").Value2)
+    endIdx = CLng(ws.Range("S6").Value2)
 
-    If max_row < min_row Or max_col < min_col Then Exit Sub
+    n = endIdx - startIdx + 1
 
-    Dim startSc As Long, endSc As Long, nSc As Long
+    If n <= 0 Then Exit Sub
 
-    startSc = CLng(wsG.Range("S5").Value2)
-    endSc = CLng(wsG.Range("S6").Value2)
-
-    nSc = endSc - startSc + 1
-
-    If nSc <= 0 Then Exit Sub
-
-    Dim nRow As Long, nCol As Long
-
-    nRow = max_row - min_row + 1
-    nCol = max_col - min_col + 1
-
-    Const SKIP_FILLED_CELLS As Boolean = True
-    Const DO_EVENTS_EVERY_N_NEW_CELLS As Long = 10
+    Const SKIP_FILLED_SCENARIOS As Boolean = True
+    Const WRITE_EVERY_N_SCENARIOS As Long = 25
+    Const DO_EVENTS_EVERY_N_SCENARIOS As Long = 100
 
     Dim calcMode As XlCalculation
     Dim eventsState As Boolean
@@ -44,46 +29,43 @@ Sub calc_matrix_with_montecarlo_fast_persist_v3_minfix()
     Dim errNum As Long
     Dim errMsg As String
 
-    Dim oldB4 As Variant, oldB6 As Variant
     Dim oldD2 As Variant, oldS8 As Variant
 
-    oldB4 = wsG.Range("B4").Value2
-    oldB6 = wsG.Range("B6").Value2
-    oldD2 = wsG.Range("D2").Value2
-    oldS8 = wsG.Range("S8").Value2
+    oldD2 = ws.Range("D2").Value2
+    oldS8 = ws.Range("S8").Value2
 
-    Dim rngB4 As Range, rngB6 As Range
     Dim rngD2 As Range, rngS8 As Range
     Dim rngB10 As Range
 
-    Set rngB4 = wsG.Range("B4")
-    Set rngB6 = wsG.Range("B6")
-    Set rngD2 = wsG.Range("D2")
-    Set rngS8 = wsG.Range("S8")
-    Set rngB10 = wsG.Range("B10")
+    Set rngD2 = ws.Range("D2")
+    Set rngS8 = ws.Range("S8")
+    Set rngB10 = ws.Range("B10")
 
-    Dim arrDiscounts As Variant, arrTerms As Variant
+    Dim outTopRow As Long, outBottomRow As Long
 
-    arrDiscounts = To2DArray( _
-        wsUp.Range(wsUp.Cells(min_row, 2), _
-                   wsUp.Cells(max_row, 2)).Value2)
+    outTopRow = 14 + startIdx
+    outBottomRow = 14 + endIdx
 
-    arrTerms = To2DArray( _
-        wsUp.Range(wsUp.Cells(2, min_col), _
-                   wsUp.Cells(2, max_col)).Value2)
+    Dim outRange As Range
 
-    Dim i As Long, k As Long, sc As Long
-    Dim rr As Long, cc As Long
+    Set outRange = ws.Range( _
+        ws.Cells(outTopRow, 58), _
+        ws.Cells(outBottomRow, 58))
 
-    Dim rVal As Variant, tVal As Variant
+    Dim outArr As Variant
 
-    Dim sumUp As Double
-    Dim avgUp As Double
+    If n = 1 Then
+        ReDim outArr(1 To 1, 1 To 1)
+        outArr(1, 1) = outRange.Value2
+    Else
+        outArr = outRange.Value2
+    End If
 
-    Dim savedCells As Long, skippedCells As Long
+    Dim i As Long, idx As Long
+    Dim skipCnt As Long, newCnt As Long
 
-    savedCells = 0
-    skippedCells = 0
+    skipCnt = 0
+    newCnt = 0
 
     With Application
         screenState = .ScreenUpdating
@@ -107,61 +89,42 @@ Sub calc_matrix_with_montecarlo_fast_persist_v3_minfix()
 
     rngD2.Value2 = False
 
-    For i = 1 To nRow
+    For i = startIdx To endIdx
 
-        rVal = arrDiscounts(i, 1)
-        rngB4.Value2 = rVal
+        idx = i - startIdx + 1
 
-        For k = 1 To nCol
+        If SKIP_FILLED_SCENARIOS Then
 
-            rr = min_row + i - 1
-            cc = min_col + k - 1
+            If Len(outArr(idx, 1)) > 0 Then
 
-            If SKIP_FILLED_CELLS Then
-
-                If Len(wsUp.Cells(rr, cc).Value2) > 0 Then
-
-                    skippedCells = skippedCells + 1
-                    GoTo NextCell
-
-                End If
+                skipCnt = skipCnt + 1
+                GoTo NextScenario
 
             End If
 
-            tVal = arrTerms(1, k)
-            rngB6.Value2 = tVal
+        End If
 
-            sumUp = 0#
+        rngS8.Value2 = i
 
-            For sc = startSc To endSc
+        Application.Calculate
 
-                rngS8.Value2 = sc
+        outArr(idx, 1) = rngB10.Value2
 
-                Application.Calculate
+        newCnt = newCnt + 1
 
-                sumUp = sumUp + CDbl(rngB10.Value2)
+        If (newCnt Mod WRITE_EVERY_N_SCENARIOS) = 0 Then
+            outRange.Value2 = outArr
+        End If
 
-            Next sc
+        If (i Mod DO_EVENTS_EVERY_N_SCENARIOS) = 0 Then
+            DoEvents
+        End If
 
-            avgUp = sumUp / nSc
-
-            wsUp.Cells(rr, cc).Value2 = avgUp
-
-            savedCells = savedCells + 1
-
-            If DO_EVENTS_EVERY_N_NEW_CELLS > 0 Then
-
-                If (savedCells Mod DO_EVENTS_EVERY_N_NEW_CELLS) = 0 Then
-                    DoEvents
-                End If
-
-            End If
-
-NextCell:
-
-        Next k
+NextScenario:
 
     Next i
+
+    outRange.Value2 = outArr
 
 CLEANUP:
 
@@ -170,8 +133,6 @@ CLEANUP:
 
     On Error Resume Next
 
-    rngB4.Value2 = oldB4
-    rngB6.Value2 = oldB6
     rngD2.Value2 = oldD2
     rngS8.Value2 = oldS8
 
@@ -192,24 +153,10 @@ CLEANUP:
 
     Else
 
-        MsgBox "Расчет MC-матрицы завершен. Новых ячеек посчитано: " & _
-               savedCells & "; пропущено заполненных: " & _
-               skippedCells, vbInformation
+        MsgBox "Цикл по Монте-Карло завершен. Новых сценариев посчитано: " & _
+               newCnt & "; пропущено заполненных: " & _
+               skipCnt, vbInformation
 
     End If
 
 End Sub
-
-
-Private Function To2DArray(ByVal v As Variant) As Variant
-
-    Dim arr(1 To 1, 1 To 1) As Variant
-
-    If IsArray(v) Then
-        To2DArray = v
-    Else
-        arr(1, 1) = v
-        To2DArray = arr
-    End If
-
-End Function
