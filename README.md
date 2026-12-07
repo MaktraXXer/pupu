@@ -1,171 +1,81 @@
-Option Explicit
-
-Sub monte_carlo_fast_safe_optimized_v4()
-
-    Dim ws As Worksheet
-
-    Set ws = Worksheets("График погашения")
-
-    Dim startIdx As Long, endIdx As Long, n As Long
-
-    startIdx = CLng(ws.Range("S5").Value2)
-    endIdx = CLng(ws.Range("S6").Value2)
-
-    n = endIdx - startIdx + 1
-
-    If n <= 0 Then Exit Sub
-
-    Const SKIP_FILLED_SCENARIOS As Boolean = True
-    Const WRITE_EVERY_N_SCENARIOS As Long = 25
-    Const DO_EVENTS_EVERY_N_SCENARIOS As Long = 100
-
-    Dim calcMode As XlCalculation
-    Dim eventsState As Boolean
-    Dim screenState As Boolean
-    Dim statusBarState As Variant
-    Dim displayStatusBarState As Boolean
-    Dim calcBeforeSaveState As Boolean
-
-    Dim errNum As Long
-    Dim errMsg As String
-
-    Dim oldD2 As Variant, oldS8 As Variant
-
-    oldD2 = ws.Range("D2").Value2
-    oldS8 = ws.Range("S8").Value2
-
-    Dim rngD2 As Range, rngS8 As Range
-    Dim rngB10 As Range, rngB11 As Range
-
-    Set rngD2 = ws.Range("D2")
-    Set rngS8 = ws.Range("S8")
-    Set rngB10 = ws.Range("B10")
-    Set rngB11 = ws.Range("B11")
-
-    Dim outTopRow As Long, outBottomRow As Long
-
-    outTopRow = 14 + startIdx
-    outBottomRow = 14 + endIdx
-
-    Dim outRange As Range
-
-    Set outRange = ws.Range( _
-        ws.Cells(outTopRow, 58), _
-        ws.Cells(outBottomRow, 59))
-
-    Dim outArr As Variant
-
-    outArr = outRange.Value2
-
-    Dim i As Long, idx As Long
-    Dim skipCnt As Long, newCnt As Long
-
-    skipCnt = 0
-    newCnt = 0
-
-    With Application
-
-        screenState = .ScreenUpdating
-        eventsState = .EnableEvents
-        displayStatusBarState = .DisplayStatusBar
-        statusBarState = .StatusBar
-        calcMode = .Calculation
-        calcBeforeSaveState = .CalculateBeforeSave
-
-    End With
-
-    On Error GoTo CLEANUP
-
-    With Application
-
-        .ScreenUpdating = False
-        .EnableEvents = False
-        .DisplayStatusBar = False
-        .StatusBar = False
-        .Calculation = xlCalculationManual
-        .CalculateBeforeSave = False
-
-    End With
-
-    rngD2.Value2 = False
-
-    For i = startIdx To endIdx
-
-        idx = i - startIdx + 1
-
-        If SKIP_FILLED_SCENARIOS Then
-
-            If Len(outArr(idx, 1)) > 0 _
-               And Len(outArr(idx, 2)) > 0 Then
-
-                skipCnt = skipCnt + 1
-
-                GoTo NextScenario
-
-            End If
-
-        End If
-
-        rngS8.Value2 = i
-
-        Application.Calculate
-
-        outArr(idx, 1) = rngB10.Value2
-        outArr(idx, 2) = rngB11.Value2
-
-        newCnt = newCnt + 1
-
-        If (newCnt Mod WRITE_EVERY_N_SCENARIOS) = 0 Then
-
-            outRange.Value2 = outArr
-
-        End If
-
-        If (i Mod DO_EVENTS_EVERY_N_SCENARIOS) = 0 Then
-
-            DoEvents
-
-        End If
-
-NextScenario:
-
-    Next i
-
-    outRange.Value2 = outArr
-
-CLEANUP:
-
-    errNum = Err.Number
-    errMsg = Err.Description
-
-    On Error Resume Next
-
-    rngD2.Value2 = oldD2
-    rngS8.Value2 = oldS8
-
-    With Application
-
-        .Calculation = calcMode
-        .CalculateBeforeSave = calcBeforeSaveState
-        .EnableEvents = eventsState
-        .StatusBar = statusBarState
-        .DisplayStatusBar = displayStatusBarState
-        .ScreenUpdating = screenState
-
-    End With
-
-    On Error GoTo 0
-
-    If errNum <> 0 Then
-
-        MsgBox "Ошибка: " & errMsg, vbExclamation
-
-    Else
-
-        MsgBox "Цикл по Монте-Карло завершен. Новых сценариев посчитано: " & _
-               newCnt & "; пропущено заполненных: " & _
-               skipCnt, vbInformation
-
-    End If
-
-End Sub
+USE ALM_TEST;
+SET NOCOUNT ON;
+
+INSERT INTO WORK.promo_new_money_rate_dict
+(
+    date_from,
+    date_to,
+    term_bucket,
+    term_min,
+    term_max,
+    conv_type,
+    amount_from,
+    amount_to,
+    promo_rate,
+    campaign_name,
+    comment,
+    is_active,
+    load_dt
+)
+SELECT
+    '20261202',
+    '44440101',
+    v.term_bucket,
+    v.term_min,
+    v.term_max,
+    v.conv_type,
+    v.amount_from,
+    v.amount_to,
+    v.promo_rate,
+
+    CONCAT(N'Промо новые деньги / ', v.term_bucket, N' дней'),
+
+    CONCAT(
+        N'с 02.12.2026; ',
+        CASE WHEN v.amount_from = 1500000
+             THEN N'>=1.5 млн'
+             ELSE N'<1.5 млн' END,
+        N'; ',
+        CASE WHEN v.conv_type = 'AT_THE_END'
+             THEN N'в конце срока'
+             ELSE N'ежемесячно' END
+    ),
+
+    1,
+    GETDATE()
+
+FROM (VALUES
+
+    (124,120,140,'AT_THE_END',    0,1499999.999999,0.143000),
+    (124,120,140,'AT_THE_END',    1500000,500000000000,0.145000),
+    (124,120,140,'NOT_AT_THE_END',0,1499999.999999,0.139000),
+    (124,120,140,'NOT_AT_THE_END',1500000,500000000000,0.141000),
+
+    (151,141,170,'AT_THE_END',    0,1499999.999999,0.143000),
+    (151,141,170,'AT_THE_END',    1500000,500000000000,0.145000),
+    (151,141,170,'NOT_AT_THE_END',0,1499999.999999,0.138000),
+    (151,141,170,'NOT_AT_THE_END',1500000,500000000000,0.140000),
+
+    (181,175,200,'AT_THE_END',    0,1499999.999999,0.143000),
+    (181,175,200,'AT_THE_END',    1500000,500000000000,0.145000),
+    (181,175,200,'NOT_AT_THE_END',0,1499999.999999,0.137000),
+    (181,175,200,'NOT_AT_THE_END',1500000,500000000000,0.139000)
+
+) v (
+    term_bucket,
+    term_min,
+    term_max,
+    conv_type,
+    amount_from,
+    amount_to,
+    promo_rate
+)
+
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM WORK.promo_new_money_rate_dict d
+    WHERE d.date_from = '20261202'
+      AND d.term_bucket = v.term_bucket
+      AND d.conv_type = v.conv_type
+      AND d.amount_from = v.amount_from
+);
