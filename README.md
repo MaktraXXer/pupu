@@ -1,89 +1,47 @@
-SET XACT_ABORT ON;
+TERMS = ['1W', '2W', '1M', '2M', '3M', '6M', '9M', '1Y', '2Y',
+         '3Y', '4Y', '5Y', '6Y', '7Y', '8Y', '9Y', '10Y']
 
-DECLARE @Apply bit = 0;
-DECLARE @Last date = '20261209';
-DECLARE @Prev date = '20261207';
+TENORS = np.array([
+    7/365, 14/365, 1/12, 2/12, 3/12, 6/12, 9/12,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+], dtype=float)
 
-DECLARE @Last1 date, @Prev1 date,
-        @Last2 date, @Prev2 date;
+if DATA_MODE == 'sql':
+    rate_hist, ois_quotes = load_sql_data()
 
-IF @@TRANCOUNT <> 0
-BEGIN
-    RAISERROR(N'Есть открытая транзакция', 16, 1);
-    RETURN;
-END;
+elif DATA_MODE == 'csv':
+    rate_hist = pd.read_csv(RUONIA_CSV)
+    ois_quotes = pd.read_csv(OIS_CSV)
 
-BEGIN TRY
-    BEGIN TRAN;
+else:
+    raise ValueError("DATA_MODE должен быть 'sql' или 'csv'")
 
-    SELECT
-        @Last1 = MAX(dt_from),
-        @Prev1 = MAX(CASE WHEN dt_from < @Last THEN dt_from END)
-    FROM ALM_TEST.alm_history.liquidity_rates_v_trading
-    WITH (UPDLOCK, HOLDLOCK);
+rate_hist = rate_hist[['dt', 'ruonia']].copy()
 
-    SELECT
-        @Last2 = MAX(dt_from),
-        @Prev2 = MAX(CASE WHEN dt_from < @Last THEN dt_from END)
-    FROM ALM_TEST.alm_history.liquidity_rates_v2
-    WITH (UPDLOCK, HOLDLOCK);
+rate_hist['dt'] = pd.to_datetime(rate_hist['dt']).dt.normalize()
+rate_hist['ruonia'] = pd.to_numeric(rate_hist['ruonia'], errors='coerce')
 
-    SELECT @Last1 AS LastTrading,
-           @Prev1 AS PrevTrading,
-           @Last2 AS LastV2,
-           @Prev2 AS PrevV2;
+rate_hist = (
+    rate_hist.loc[rate_hist['dt'].between(HISTORY_START, REPORT_DATE)]
+    .sort_values('dt')
+    .reset_index(drop=True)
+)
 
-    IF @Last1 = @Last AND @Prev1 = @Prev
-       AND @Last2 = @Last AND @Prev2 = @Prev
-    BEGIN
+if rate_hist.empty:
+    raise ValueError('История RUONIA отсутствует.')
 
-        SELECT 'Trading' AS TableName,
-               dt_from, dt_to, COUNT(*) AS Cnt
-        FROM ALM_TEST.alm_history.liquidity_rates_v_trading
-        WHERE dt_from IN (@Last, @Prev)
-        GROUP BY dt_from, dt_to
+if rate_hist['dt'].duplicated().any():
+    raise ValueError('В RUONIA есть дубли дат.')
 
-        UNION ALL
+print(f'RUONIA: {len(rate_hist)} наблюдений')
+print(f'Период: {rate_hist.dt.min().date()} — {rate_hist.dt.max().date()}')
 
-        SELECT 'V2', dt_from, dt_to, COUNT(*)
-        FROM ALM_TEST.alm_history.liquidity_rates_v2
-        WHERE dt_from IN (@Last, @Prev)
-        GROUP BY dt_from, dt_to;
+display(rate_hist.tail())
 
-        IF @Apply = 1
-        BEGIN
+(rate_hist.set_index('dt')['ruonia'] * 100).plot(
+    title='История RUONIA',
+    ylabel='Годовая ставка, %'
+)
 
-            DELETE FROM ALM_TEST.alm_history.liquidity_rates_v_trading
-            WHERE dt_from = @Last;
-
-            UPDATE ALM_TEST.alm_history.liquidity_rates_v_trading
-            SET dt_to = '44440101'
-            WHERE dt_from = @Prev;
-
-            DELETE FROM ALM_TEST.alm_history.liquidity_rates_v2
-            WHERE dt_from = @Last;
-
-            UPDATE ALM_TEST.alm_history.liquidity_rates_v2
-            SET dt_to = '44440101'
-            WHERE dt_from = @Prev;
-
-            COMMIT TRAN;
-        END
-        ELSE
-            ROLLBACK TRAN;
-
-    END
-    ELSE
-    BEGIN
-        RAISERROR(N'Даты загрузок не совпадают', 16, 1);
-    END;
-
-END TRY
-BEGIN CATCH
-    IF @@TRANCOUNT > 0
-        ROLLBACK TRAN;
-
-    DECLARE @Err nvarchar(4000);
-    SET @Err = ERROR_MESSAGE();
-    RAISERROR(N'%s', 16, 1, @Err);
-END CATCH;
+plt.tight_layout()
+plt.show()
