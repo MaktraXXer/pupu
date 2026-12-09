@@ -2,61 +2,46 @@ def plot_forecast(paths, params, title):
     stats = forecast_statistics(paths)
     months = stats.month.to_numpy()
 
-    plt.figure(figsize=(14, 5))
-    plt.fill_between(
-        months, stats.p05*100, stats.p95*100,
-        alpha=0.2, label='90% сценариев (P05–P95)'
-    )
-    plt.plot(months, stats['mean']*100,
-             lw=2, label='Среднее по сценариям')
+    fig, ax = plt.subplots(figsize=(14, 5))
 
-    plt.title(title)
-    plt.xlabel('Горизонт, месяцев')
-    plt.ylabel('RUONIA 1M, %')
-    plt.legend()
+    ax.fill_between(
+        months, stats.p05*100, stats.p95*100,
+        color='#9DB5C9', alpha=0.4,
+        label='90% сценариев'
+    )
+
+    ax.plot(
+        months, paths[:, :100]*100,
+        color='#7894AA', alpha=0.10, lw=0.5
+    )
+
+    ax.plot(
+        months, stats['mean']*100,
+        color='#2F6497', lw=1.8,
+        label='Среднее по сценариям'
+    )
+
+    ax.set_title(title, fontsize=11)
+    ax.set_xlabel('Горизонт, месяцев', fontsize=10)
+    ax.set_ylabel('RUONIA, %', fontsize=10)
+
+    ax.set_xlim(0, months[-1])
+    ax.set_ylim(0, 40)
+
+    ax.set_xticks(np.arange(0, months[-1]+1, 36))
+    ax.set_yticks(np.arange(0, 41, 5))
+
+    ax.grid(True, color='gray', alpha=0.35, lw=0.6)
+    ax.legend(loc='upper right', fontsize=9)
+    ax.tick_params(labelsize=9)
+
     plt.tight_layout()
+    fig.savefig('CIRPP_forecast.png', dpi=300, bbox_inches='tight')
     plt.show()
 
     return stats
 
+
 stats_hist = plot_forecast(
-    X, P_HIST, 'MONTE-CARLO прогноз RUONIA 1M - CIR++'
+    X, P_HIST, 'Monte-Carlo прогноз RUONIA — CIR++'
 )
-
------
-
-months = stats_hist.month.to_numpy()
-
-phi, _, _, _, mean_x = cir_marginal(months*DT, P_HIST)
-
-analytic_mean = mean_x + phi
-
-plt.figure(figsize=(14, 5))
-plt.plot(months, stats_hist['mean']*100, label='Среднее Monte Carlo')
-plt.plot(months, stats_hist.p50*100, '--', label='Медиана Monte Carlo')
-plt.plot(months, analytic_mean*100, ':', label='Аналитическое среднее CIR++')
-
-plt.title('Сравнение оценок RUONIA')
-plt.xlabel('Горизонт, месяцев')
-plt.ylabel('RUONIA 1M, %')
-plt.legend()
-plt.tight_layout()
-plt.show()
-
-
----
-
-points = [1, 3, 6, 12, 24, 36, 60, 120, 240, 360]
-
-table = stats_hist.assign(analytic_mean=analytic_mean)
-table = table.set_index('month')
-table = table.loc[table.index.intersection(points)]*100
-
-display(table.rename(columns={
-    'mean': 'Среднее, %',
-    'std': 'Ст. отклонение, п.п.',
-    'p05': 'P05, %',
-    'p50': 'Медиана, %',
-    'p95': 'P95, %',
-    'analytic_mean': 'Аналитическое среднее, %'
-}).round(3))
