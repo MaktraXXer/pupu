@@ -1,73 +1,47 @@
-WITH params AS (
-    SELECT
-        DATE '2026-11-29' AS dt_rep,
-        654 AS prod_id,
-        810 AS cur
-    FROM dual
-),
+TERMS = ['1W', '2W', '1M', '2M', '3M', '6M', '9M', '1Y', '2Y',
+         '3Y', '4Y', '5Y', '6Y', '7Y', '8Y', '9Y', '10Y']
 
-contracts AS (
-    SELECT
-        c.cli_id,
-        c.prod_id,
-        c.con_id,
-        c.dt_open
-    FROM dds.contract c
-    CROSS JOIN params p
-    WHERE c.prod_id = p.prod_id
-      AND c.cur = p.cur
-      AND c.dt_open < p.dt_rep + 1
-      AND c.dt_close_fact > p.dt_rep
-),
+TENORS = np.array([
+    7/365, 14/365, 1/12, 2/12, 3/12, 6/12, 9/12,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+], dtype=float)
 
-flags AS (
-    SELECT
-        c.cli_id,
-        MAX(
-            CASE
-                WHEN c.dt_open >= TRUNC(ADD_MONTHS(p.dt_rep, -1), 'MM')
-                 AND c.dt_open < TRUNC(p.dt_rep, 'MM')
-                THEN 1 ELSE 0
-            END
-        ) AS flag_prev_month,
-        MAX(
-            CASE
-                WHEN c.dt_open >= TRUNC(p.dt_rep, 'MM')
-                 AND c.dt_open < p.dt_rep + 1
-                THEN 1 ELSE 0
-            END
-        ) AS flag_curr_month
-    FROM contracts c
-    CROSS JOIN params p
-    GROUP BY c.cli_id
+if DATA_MODE == 'sql':
+    rate_hist, ois_quotes = load_sql_data()
+
+elif DATA_MODE == 'csv':
+    rate_hist = pd.read_csv(RUONIA_CSV)
+    ois_quotes = pd.read_csv(OIS_CSV)
+
+else:
+    raise ValueError("DATA_MODE должен быть 'sql' или 'csv'")
+
+rate_hist = rate_hist[['dt', 'ruonia']].copy()
+
+rate_hist['dt'] = pd.to_datetime(rate_hist['dt']).dt.normalize()
+rate_hist['ruonia'] = pd.to_numeric(rate_hist['ruonia'], errors='coerce')
+
+rate_hist = (
+    rate_hist.loc[rate_hist['dt'].between(HISTORY_START, REPORT_DATE)]
+    .sort_values('dt')
+    .reset_index(drop=True)
 )
 
-SELECT
-    c.cli_id,
-    c.con_id,
-    c.dt_open,
-    s.out_rub,
-    t.con_rate AS rate_balance,
-    j.con_attr_val,
-    NVL(f.flag_prev_month, 0) AS flag_prev_month,
-    NVL(f.flag_curr_month, 0) AS flag_curr_month
-FROM contracts c
-CROSS JOIN params p
+if rate_hist.empty:
+    raise ValueError('История RUONIA отсутствует.')
 
-LEFT JOIN dds.con_rate t
-       ON c.con_id = t.con_id
-      AND p.dt_rep BETWEEN t.dt_from AND t.dt_to
+if rate_hist['dt'].duplicated().any():
+    raise ValueError('В RUONIA есть дубли дат.')
 
-LEFT JOIN dm_common.cdm_con_rest s
-       ON c.con_id = s.con_id
-      AND s.dt_rep = p.dt_rep
+print(f'RUONIA: {len(rate_hist)} наблюдений')
+print(f'Период: {rate_hist.dt.min().date()} — {rate_hist.dt.max().date()}')
 
-LEFT JOIN dds.con_attr j
-       ON c.con_id = j.con_id
-      AND j.con_attr_code = 'CLI_BIZ'
-      AND p.dt_rep BETWEEN j.dt_from AND j.dt_to
+display(rate_hist.tail())
 
-LEFT JOIN flags f
-       ON c.cli_id = f.cli_id
+(rate_hist.set_index('dt')['ruonia'] * 100).plot(
+    title='История RUONIA',
+    ylabel='Годовая ставка, %'
+)
 
-ORDER BY c.cli_id, c.dt_open;
+plt.tight_layout()
+plt.show()
