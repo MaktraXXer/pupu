@@ -1,47 +1,74 @@
-TERMS = ['1W', '2W', '1M', '2M', '3M', '6M', '9M', '1Y', '2Y',
-         '3Y', '4Y', '5Y', '6Y', '7Y', '8Y', '9Y', '10Y']
+### Построение рыночной кривой OIS
 
-TENORS = np.array([
-    7/365, 14/365, 1/12, 2/12, 3/12, 6/12, 9/12,
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10
-], dtype=float)
+Исходные котировки OIS MID предполагают выплаты в конце срока
+для сроков до года и ежегодные выплаты для сроков свыше года.
 
-if DATA_MODE == 'sql':
-    rate_hist, ois_quotes = load_sql_data()
+Через бутстрэппинг рассчитываем дисконт-факторы и переводим
+их в непрерывные бескупонные ставки ZCYC.
 
-elif DATA_MODE == 'csv':
-    rate_hist = pd.read_csv(RUONIA_CSV)
-    ois_quotes = pd.read_csv(OIS_CSV)
+Из ZCYC получаем мгновенную форвардную кривую, на которую
+калибруется CIR++. После 10 лет ставка ZCYC фиксируется.
 
-else:
-    raise ValueError("DATA_MODE должен быть 'sql' или 'csv'")
 
-rate_hist = rate_hist[['dt', 'ruonia']].copy()
+ois = ois_quotes.copy()
 
-rate_hist['dt'] = pd.to_datetime(rate_hist['dt']).dt.normalize()
-rate_hist['ruonia'] = pd.to_numeric(rate_hist['ruonia'], errors='coerce')
+ois['term'] = ois['term'].str.upper().str.extract(r'(\d+[WMY])', expand=False)
+ois = ois.set_index('term').loc[TERMS].reset_index()
+ois['tenor'] = TENORS
 
-rate_hist = (
-    rate_hist.loc[rate_hist['dt'].between(HISTORY_START, REPORT_DATE)]
-    .sort_values('dt')
-    .reset_index(drop=True)
-)
+display(ois[['term', 'ois_rate']].round(6))
 
-if rate_hist.empty:
-    raise ValueError('История RUONIA отсутствует.')
+plt.figure(figsize=(12, 4))
+plt.plot(ois['tenor'], ois['ois_rate'] * 100, marker='o')
+plt.title('Исходные котировки OIS MID')
+plt.ylabel('% годовых')
+plt.xlabel('Срок, лет')
+plt.grid()
+plt.show()
 
-if rate_hist['dt'].duplicated().any():
-    raise ValueError('В RUONIA есть дубли дат.')
+# Бутстрэппинг
+ois['df'] = 1 / (1 + ois['ois_rate'] * ois['tenor'])
 
-print(f'RUONIA: {len(rate_hist)} наблюдений')
-print(f'Период: {rate_hist.dt.min().date()} — {rate_hist.dt.max().date()}')
+for i in range(8, len(ois)):
+    k = ois.loc[i, 'ois_rate']
+    ois.loc[i, 'df'] = (1 - k * ois.loc[7:i-1, 'df'].sum()) / (1 + k)
 
-display(rate_hist.tail())
+ois['ois_cont'] = -np.log(ois['df']) / ois['tenor']
 
-(rate_hist.set_index('dt')['ruonia'] * 100).plot(
-    title='История RUONIA',
-    ylabel='Годовая ставка, %'
-)
+# Непрерывная бескупонная ставка
+def ZCYC(t):
+    return np.interp(t, ois['tenor'], ois['ois_cont'])
 
-plt.tight_layout()
+# Мгновенная рыночная форвардная ставка
+def f_market(t):
+    h = 1e-6
+    return ZCYC(t) + t * (ZCYC(t+h) - ZCYC(t-h)) / (2*h)
+
+ois['forward'] = f_market(ois['tenor'].to_numpy())
+
+display(ois[['term', 'ois_cont', 'forward']].round(6))
+
+t = np.linspace(0, 30, 361)
+
+plt.figure(figsize=(12, 4))
+plt.plot(t, ZCYC(t)*100, label='Zero OIS')
+plt.plot(t, f_market(t)*100, label='Рыночный форвард')
+plt.title('Рыночная кривая для CIR++')
+plt.xlabel('Срок, лет')
+plt.ylabel('% годовых')
+plt.legend()
+plt.grid()
+plt.show()
+
+def ois_df(t):
+    return np.exp(-ZCYC(t) * t)
+
+display(ois[['term', 'tenor', 'ois_rate', 'ois_cont', 'df']].round(6))
+
+plt.figure(figsize=(12, 4))
+plt.plot(t, ois_df(t))
+plt.title('Кривая дисконт-факторов OIS')
+plt.xlabel('Срок, лет')
+plt.ylabel('Дисконт-фактор')
+plt.grid()
 plt.show()
