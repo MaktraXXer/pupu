@@ -85,15 +85,9 @@ SELECT
     b.con_attr_val,
     b.flag_prev_month,
     b.flag_curr_month,
-
-    NVL(b.rate_balance, 0) * NVL(b.out_rub, 0)
-        AS "Rate*OUT",
-
-    b.flag_con_curr_month
-        AS "Вклад Открыт в Текущем месяце?",
-
+    NVL(b.rate_balance, 0) * NVL(b.out_rub, 0) AS "Rate*OUT",
+    b.flag_con_curr_month,
     b.flag_con_prev_month
-        AS "Вклад Открыт в предыдущем месяце?"
 
 FROM base b
 CROSS JOIN params p
