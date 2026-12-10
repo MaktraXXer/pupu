@@ -1,59 +1,33 @@
-SET NOCOUNT ON;
+# Однодневный форвард RUONIA
+def forward_1d(t):
+    d = 1 / 365
+    return (ZCYC(t+d)*(t+d) - ZCYC(t)*t) / d
 
-DECLARE @dt date = '20260801';
-DECLARE @DateTo date = '20261206';
-DECLARE @CliID bigint = 3943267576;
 
-DROP TABLE IF EXISTS #client_bal;
+days = np.arange(1, round(FORECAST_MONTHS * DT * 365) + 1)
+t_daily = (days - 1) / 365
 
-CREATE TABLE #client_bal (
-    dt_rep date,
-    cur varchar(10),
-    ostatok_na_vkladah decimal(28,6),
-    ostatok_na_NS decimal(28,6),
-    ostatok_na_dvs decimal(28,6)
-);
+market_curve_daily = pd.DataFrame({
+    'day': days,
+    'tenor': days / 365,
+    'zero_rate': ZCYC(days / 365),
+    'forward_1d': forward_1d(t_daily)
+})
 
-WHILE @dt <= @DateTo
-BEGIN
+display(market_curve_daily.round(6))
 
-    INSERT INTO #client_bal
-    SELECT
-        @dt,
-        t.cur,
-        SUM(CASE WHEN t.section_name = N'Срочные'
-                 THEN t.out_rub ELSE 0 END),
-        SUM(CASE WHEN t.section_name = N'Накопительный счёт'
-                 THEN t.out_rub ELSE 0 END),
-        SUM(CASE WHEN t.section_name = N'До востребования'
-                 THEN t.out_rub ELSE 0 END)
+plt.figure(figsize=(14, 4))
+plt.plot(days/365, market_curve_daily.zero_rate*100,
+         '--', label='Zero OIS')
+plt.plot(days/365, market_curve_daily.forward_1d*100,
+         label='Однодневный форвард OIS RUONIA')
 
-    FROM ALM.ALM.VW_balance_rest_all t WITH (NOLOCK)
-
-    WHERE t.dt_rep = @dt
-      AND t.cli_id = @CliID
-      AND t.block_name = N'Привлечение ФЛ'
-      AND t.od_flag = 1
-      AND t.out_rub >= 0
-      AND t.section_name IN (
-          N'Срочные',
-          N'Накопительный счёт',
-          N'До востребования'
-      )
-
-    GROUP BY t.cur
-
-    OPTION (MAXDOP 1, RECOMPILE);
-
-    SET @dt = DATEADD(day,1,@dt);
-
-END;
-
-SELECT
-    dt_rep,
-    cur,
-    ostatok_na_vkladah / 1e9 AS ostatok_na_vkladah,
-    ostatok_na_NS / 1e9 AS ostatok_na_NS,
-    ostatok_na_dvs / 1e9 AS ostatok_na_dvs
-FROM #client_bal
-ORDER BY dt_rep, cur;
+plt.axvline(10, linestyle=':', color='gray')
+plt.title('Рыночная форвардная кривая RUONIA')
+plt.xlabel('Горизонт, лет')
+plt.ylabel('% годовых')
+plt.ylim(10, 20)
+plt.yticks(np.arange(10, 21, 2))
+plt.legend()
+plt.grid(alpha=0.3)
+plt.show()
