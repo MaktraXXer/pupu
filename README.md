@@ -1,211 +1,246 @@
+USE ALM_TEST;
 SET NOCOUNT ON;
+SET XACT_ABORT ON;
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
 
-DECLARE @dt date = '20260415';
-DECLARE @prev date;
-DECLARE @next date;
+IF @@TRANCOUNT <> 0
+    THROW 50001, N'Сначала завершите открытую транзакцию.', 1;
 
-DROP TABLE IF EXISTS #bal;
-DROP TABLE IF EXISTS #res;
-
-CREATE TABLE #bal (
-    dt_rep date,
-    cli_id bigint,
-    is_retail int,
-    is_private int,
-    has_exit int,
-    has_ns int,
-    exit_td decimal(28,6),
-    ns decimal(28,6),
-    opened_td decimal(28,6),
-    PRIMARY KEY (dt_rep, cli_id)
+DECLARE @defs TABLE (
+    id int PRIMARY KEY,
+    definition nvarchar(max)
 );
 
-CREATE TABLE #res (
-    base_date date,
-    analysis_date date,
-    client_group int,
-    clients_count bigint,
-    exit_td decimal(28,6),
-    ns_start decimal(28,6),
-    ns_end decimal(28,6),
-    opened_td decimal(28,6)
+INSERT INTO @defs
+VALUES
+(
+    1,
+    OBJECT_DEFINITION(OBJECT_ID(
+        N'reports.fn_NewAttractionVolumes_forDimaMASS_Weekly_PQ'))
+),
+(
+    2,
+    OBJECT_DEFINITION(OBJECT_ID(
+        N'reports.fn_NewAttractionVolumes_forDimaPRIVATE_Weekly_PQ'))
 );
 
-WHILE @dt <= '20261115'
+IF EXISTS (
+    SELECT 1 FROM @defs WHERE definition IS NULL
+)
+    THROW 50002, N'Не удалось получить определения функций.', 1;
+
+IF EXISTS (
+    SELECT 1 FROM @defs
+    WHERE definition LIKE N'%Авансовый вклад%'
+)
+    THROW 50003, N'Категория уже присутствует в одной из функций.', 1;
+
+DECLARE @flag nvarchar(max) = N'
+    CASE
+        WHEN v.PROD_ID = 347
+          OR v.PROD_NAME_res = N''Российский Капитал VIP''
+        THEN 1 ELSE 0
+    END AS is_advance';
+
+DECLARE @patch TABLE (
+    id int IDENTITY(1,1) PRIMARY KEY,
+    fn_id int,
+    old_text nvarchar(500),
+    new_text nvarchar(max),
+    expected_count int
+);
+
+INSERT INTO @patch
+VALUES
+
+(1,
+ N'is_mp int NULL,',
+ N'is_mp int NULL, is_advance int NULL,',
+ 1),
+
+(1,
+ N'END AS is_mp',
+ N'END AS is_mp, ' + @flag,
+ 1),
+
+(1,
+ N'WHEN m.is_mp = 1',
+ N'WHEN m.is_advance = 1 THEN N''Авансовый вклад''
+   WHEN m.is_mp = 1',
+ 1),
+
+(2,
+ N'is_float int,',
+ N'is_float int, is_advance int,',
+ 1),
+
+(2,
+ N'CAST(v.dt_open AS date) AS dt_open,',
+ N'CAST(v.dt_open AS date) AS dt_open, ' + @flag + N',',
+ 1),
+
+(2,
+ N's.is_float,',
+ N's.is_float, s.is_advance,',
+ 1),
+
+(2,
+ N'WHEN j.is_float = 1',
+ N'WHEN j.is_advance = 1 THEN N''Авансовый вклад''
+   WHEN j.is_float = 1',
+ 1);
+
+
+DECLARE @f int = 1;
+DECLARE @raw nvarchar(50);
+DECLARE @ref nvarchar(50);
+DECLARE @verify nvarchar(max);
+
+WHILE @f <= 2
 BEGIN
 
-    SET @prev = DATEADD(month,-1,@dt);
-    SET @next = DATEADD(month,1,@dt);
+    SET @raw = CASE WHEN @f = 1
+                   THEN N'@W3_Raw' ELSE N'@PR_Raw' END;
 
-    ;WITH src AS (
-        SELECT
-            t.cli_id,
-            CAST(t.out_rub AS decimal(28,6)) AS amt,
+    SET @ref = CASE WHEN @f = 1
+                   THEN N'@W3_Reference' ELSE N'@PR_Reference' END;
 
-            CASE WHEN t.seg_name = N'Розничный бизнес'
-                 THEN 1 ELSE 0 END AS is_retail,
+    SET @verify =
+        N' WHERE Segment = N''Итого''
+           OR NOT EXISTS (
+               SELECT 1 FROM ' + @raw + N'
+               WHERE Segment = N''Авансовый вклад''
+           )';
 
-            CASE WHEN t.TSEGMENTNAME = N'ДЧБО'
-                 THEN 1 ELSE 0 END AS is_private,
+    INSERT INTO @patch
+    VALUES
+    (
+        @f,
+        N'SELECT * FROM ' + @raw,
+        N'SELECT * FROM ' + @raw + @verify,
+        2
+    ),
+    (
+        @f,
+        N'SELECT * FROM ' + @ref,
+        N'SELECT * FROM ' + @ref + @verify,
+        2
+    );
 
-            CASE WHEN t.section_name = N'Накопительный счёт'
-                 THEN 1 ELSE 0 END AS is_ns,
-
-            CASE WHEN t.section_name = N'Срочные'
-                  AND t.dt_close_plan >= DATEADD(day,1,@dt)
-                  AND t.dt_close_plan < DATEADD(day,1,@next)
-                 THEN 1 ELSE 0 END AS is_exit,
-
-            CASE WHEN t.section_name = N'Срочные'
-                  AND t.dt_open >= DATEADD(day,1,@prev)
-                  AND t.dt_open < DATEADD(day,1,@dt)
-                 THEN 1 ELSE 0 END AS is_opened
-
-        FROM ALM.ALM.VW_balance_rest_all t
-
-        WHERE t.dt_rep = @dt
-          AND t.section_name IN (
-              N'Срочные',N'Накопительный счёт'
-          )
-          AND t.block_name = N'Привлечение ФЛ'
-          AND t.acc_role = N'LIAB'
-          AND t.od_flag = 1
-          AND t.cur = '810'
-          AND t.out_rub >= 0
-          AND t.cli_id IS NOT NULL
-          AND t.cli_id <> 111
-    )
-
-    INSERT INTO #bal
-    SELECT
-        @dt,
-        cli_id,
-        MAX(is_retail),
-        MAX(is_private),
-        MAX(is_exit),
-        MAX(is_ns),
-        SUM(CASE WHEN is_exit = 1 THEN amt ELSE 0 END),
-        SUM(CASE WHEN is_ns = 1 THEN amt ELSE 0 END),
-        SUM(CASE WHEN is_opened = 1 THEN amt ELSE 0 END)
-
-    FROM src
-    GROUP BY cli_id
-
-    OPTION (MAXDOP 1, RECOMPILE);
-
-    IF NOT EXISTS (
-        SELECT 1 FROM #bal WHERE dt_rep = @dt
-    )
-        THROW 50001, 'Balance snapshot not found', 1;
-
-    IF @dt > '20260415'
-    BEGIN
-
-        INSERT INTO #res
-
-        SELECT
-            @prev,
-            @dt,
-            g.client_group,
-            COUNT_BIG(*),
-
-            SUM(b.exit_td),
-            SUM(b.ns),
-            SUM(ISNULL(e.ns,0)),
-            SUM(ISNULL(e.opened_td,0))
-
-        FROM #bal b
-
-        LEFT JOIN #bal e
-            ON e.cli_id = b.cli_id
-           AND e.dt_rep = @dt
-
-        CROSS APPLY (
-            VALUES (
-                CASE WHEN b.has_exit = 1 THEN 1 ELSE 2 END
-            )
-        ) g(client_group)
-
-        WHERE b.dt_rep = @prev
-          AND b.is_retail = 1
-          AND b.is_private = 0
-          AND (b.has_exit = 1 OR b.has_ns = 1)
-
-        GROUP BY g.client_group
-
-        OPTION (MAXDOP 1, RECOMPILE);
-
-        DELETE FROM #bal WHERE dt_rep = @prev;
-
-    END;
-
-    SET @dt = DATEADD(month,1,@dt);
+    SET @f += 1;
 
 END;
 
 
-;WITH agg AS (
+DECLARE @i int = 1;
+DECLARE @last int = (SELECT MAX(id) FROM @patch);
+DECLARE @sql nvarchar(max);
+DECLARE @old nvarchar(500);
+DECLARE @new nvarchar(max);
+DECLARE @expected int;
+DECLARE @actual int;
+DECLARE @msg nvarchar(2048);
+
+WHILE @i <= @last
+BEGIN
+
     SELECT
-        GROUPING(base_date) AS is_total,
+        @f = fn_id,
+        @old = old_text,
+        @new = new_text,
+        @expected = expected_count
+    FROM @patch
+    WHERE id = @i;
 
-        MIN(base_date) AS base_date,
-        MAX(analysis_date) AS analysis_date,
+    SELECT @sql = definition
+    FROM @defs
+    WHERE id = @f;
 
-        client_group,
-        SUM(clients_count) AS clients_count,
+    SET @actual = (
+        DATALENGTH(@sql)
+        - DATALENGTH(REPLACE(@sql, @old, N''))
+    ) / DATALENGTH(@old);
 
-        CAST(SUM(exit_td) AS decimal(28,6)) AS exit_td,
-        CAST(SUM(ns_start) AS decimal(28,6)) AS ns_start,
-        CAST(SUM(ns_end) AS decimal(28,6)) AS ns_end,
-        CAST(SUM(opened_td) AS decimal(28,6)) AS opened_td
+    IF @actual <> @expected
+    BEGIN
+        SET @msg = CONCAT(
+            N'Структура функции отличается. ',
+            CASE WHEN @f = 1 THEN N'MASS' ELSE N'PRIVATE' END,
+            N'. Блок: ', @old
+        );
 
-    FROM #res
+        THROW 50004, @msg, 1;
+    END;
 
-    GROUP BY GROUPING SETS (
-        (base_date,analysis_date,client_group),
-        (client_group)
-    )
-)
+    UPDATE @defs
+    SET definition = REPLACE(@sql, @old, @new)
+    WHERE id = @f;
 
-SELECT
-    CASE WHEN is_total = 1
-         THEN N'Исторический коэффициент'
-         ELSE N'Период'
-    END AS period_type,
+    SET @i += 1;
 
-    base_date,
-    analysis_date,
+END;
 
-    CASE WHEN client_group = 1
-         THEN N'1. С вкладами к выходу'
-         ELSE N'2. Люди с НС'
-    END AS client_group,
 
-    clients_count,
+DECLARE @pos int;
+DECLARE @prefix nvarchar(100);
 
-    exit_td / 1e9 AS exit_td,
-    ns_start / 1e9 AS ns_start,
-    ns_end / 1e9 AS ns_end,
-    opened_td / 1e9 AS opened_td,
+BEGIN TRY
 
-    CAST(k.ret_td AS decimal(12,6)) AS retention_td,
-    CAST(k.ret_ns AS decimal(12,6)) AS retention_ns,
-    CAST(k.ret_total AS decimal(12,6)) AS retention_total,
+    BEGIN TRAN;
 
-    CAST(1 - k.ret_td AS decimal(12,6)) AS outflow_td,
-    CAST(1 - k.ret_ns AS decimal(12,6)) AS outflow_ns,
-    CAST(1 - k.ret_total AS decimal(12,6)) AS outflow_total
+    SET @f = 1;
 
-FROM agg
+    WHILE @f <= 2
+    BEGIN
 
-CROSS APPLY (
-    VALUES (
-        opened_td / NULLIF(exit_td,0),
-        ns_end / NULLIF(ns_start,0),
-        (ns_end + opened_td) / NULLIF(ns_start + exit_td,0)
-    )
-) k(ret_td,ret_ns,ret_total)
+        SELECT @sql = definition
+        FROM @defs
+        WHERE id = @f;
 
-ORDER BY is_total,base_date,client_group
+        SET @pos = CHARINDEX(
+            N'FUNCTION',
+            @sql COLLATE Latin1_General_100_CI_AS
+        );
 
-OPTION (MAXDOP 1, RECOMPILE);
+        IF @pos = 0
+            THROW 50005, N'Заголовок FUNCTION не найден.', 1;
+
+        SET @prefix = LTRIM(RTRIM(
+            REPLACE(REPLACE(REPLACE(
+                LEFT(@sql,@pos-1),
+                CHAR(13),N' '),
+                CHAR(10),N' '),
+                CHAR(9),N' ')
+        ));
+
+        WHILE CHARINDEX(N'  ',@prefix) > 0
+            SET @prefix = REPLACE(@prefix,N'  ',N' ');
+
+        IF UPPER(@prefix) NOT IN (
+            N'CREATE', N'ALTER', N'CREATE OR ALTER'
+        )
+            THROW 50006, N'Неизвестный заголовок функции.', 1;
+
+        SET @sql = N'ALTER '
+                 + SUBSTRING(@sql,@pos,LEN(@sql));
+
+        EXEC sys.sp_executesql @sql;
+
+        SET @f += 1;
+
+    END;
+
+    COMMIT TRAN;
+
+    SELECT N'Обе функции успешно обновлены' AS result;
+
+END TRY
+BEGIN CATCH
+
+    IF @@TRANCOUNT > 0
+        ROLLBACK TRAN;
+
+    THROW;
+
+END CATCH;
