@@ -1,30 +1,37 @@
 Option Explicit
 
-Sub ImportLiquidityRates_UL_V2()
+Sub sendControlling()
 
-    Const SHEET_NAME As String = "Ставка ликвидности депозиты ЮЛ"
+    Dim wb As Workbook
 
-    Dim ws As Worksheet
-    Dim conn As Object
+    Dim reportSheet As Worksheet
+    Dim optSheet As Worksheet
+    Dim liqUlSheet As Worksheet
+    Dim floatSheet As Worksheet
+    Dim formatSheet As Worksheet
 
-    Dim r As Long, col As Long, j As Long
-    Dim termDays(5 To 18) As Long
+    Dim OutApp As Object
+    Dim OutMail As Object
+    Dim wEditor As Object
+    Dim wRange As Object
 
-    Dim isPdr As Long
-    Dim isFinanceLcr As Long
-    Dim isFloatRate As Long
+    Dim t As String
+    Dim emailto As String
+    Dim mainText As String
+    Dim optText As String
+    Dim optCur As String
+    Dim liqDate As String
 
-    Dim seen(0 To 1, 0 To 1, 0 To 1) As Boolean
+    Dim sendMain As Boolean
+    Dim sendCNY As Boolean
+    Dim sendUSD As Boolean
+    Dim sendOptions As Boolean
+    Dim sendLiqUL As Boolean
+    Dim sendFloat As Boolean
 
-    Dim curCode As String
-    Dim dtFrom As String
-    Dim rateValue As Double
+    Dim anySelected As Boolean
+    Dim firstBlock As Boolean
 
-    Dim sql As String
-    Dim valuesSQL As String
-    Dim joinKey As String
-
-    Dim recordCount As Long
     Dim stage As String
     Dim errorText As String
     Dim oldScreenUpdating As Boolean
@@ -34,322 +41,266 @@ Sub ImportLiquidityRates_UL_V2()
     oldScreenUpdating = Application.ScreenUpdating
     Application.ScreenUpdating = False
 
-    '========================
-    ' Поиск листа
-    '========================
-
-    stage = "Поиск листа"
-
-    Set ws = LiqUL_FindSheet(ThisWorkbook, SHEET_NAME)
+    Set wb = ThisWorkbook
 
     '========================
-    ' Валюта и дата
+    ' Основные листы
     '========================
 
-    stage = "Проверка валюты и даты"
+    stage = "Поиск основных листов"
 
-    curCode = Trim$(CStr(ws.Range("B1").Value))
+    Set reportSheet = Ctl_FindSheet(wb, "Шаблон")
 
-    Select Case curCode
+    Set formatSheet = Ctl_FindSheet(wb, _
+        "Формат для отправок")
 
-        Case "810", "156", "840", "978"
+    '========================
+    ' Дата
+    '========================
 
-        Case Else
+    stage = "Проверка даты ЕТС"
 
-            Err.Raise vbObjectError + 1001, , _
-                "В B1 ожидается валюта 810/156/840/978"
+    If Not IsDate(reportSheet.Range("B2").Value) Then
 
-    End Select
-
-    If Not IsDate(ws.Range("B2").Value) Then
-
-        Err.Raise vbObjectError + 1002, , _
-            "Некорректная дата в B2"
+        Err.Raise vbObjectError + 2001, , _
+            "Некорректная дата в B2 листа Шаблон"
 
     End If
 
-    dtFrom = Format$(CDate(ws.Range("B2").Value), "yyyymmdd")
+    t = Format$(CDate(reportSheet.Range("B2").Value), "dd.mm.yyyy")
 
     '========================
-    ' Проверка новой структуры
+    ' Чтение флагов
     '========================
 
-    stage = "Проверка заголовков"
+    stage = "Чтение флагов"
 
-    If UCase$(Trim$(CStr(ws.Range("B5").Value))) <> "IS_PDR" Or _
-       UCase$(Trim$(CStr(ws.Range("C5").Value))) <> "IS_FINANCE_LCR" Or _
-       UCase$(Trim$(CStr(ws.Range("D5").Value))) <> "IS_FLOATRATE" Then
+    With formatSheet
 
-        Err.Raise vbObjectError + 1003, , _
-            "В B5:D5 ожидаются IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE"
+        sendMain = Ctl_ReadFlag(.Range("AH10"))
+        sendCNY = Ctl_ReadFlag(.Range("AK10"))
+        sendUSD = Ctl_ReadFlag(.Range("AN10"))
+        sendOptions = Ctl_ReadFlag(.Range("AH12"))
+        sendLiqUL = Ctl_ReadFlag(.Range("AH14"))
+        sendFloat = Ctl_ReadFlag(.Range("AL13"))
+
+    End With
+
+    anySelected = sendMain Or sendCNY Or sendUSD Or _
+                  sendOptions Or sendLiqUL Or sendFloat
+
+    firstBlock = True
+
+    '========================
+    ' Дополнительные листы
+    '========================
+
+    If sendOptions Then
+
+        stage = "Поиск листа опций ФЛ FIX"
+
+        Set optSheet = Ctl_FindSheet(wb, _
+            "Опции вклады ФЛ в любой валюте")
+
+        optCur = Trim$(CStr(optSheet.Range("B1").Value))
 
     End If
 
-    '========================
-    ' Проверка сроков E5:R5
-    '========================
+    If sendFloat Then
 
-    stage = "Проверка сроков"
+        stage = "Поиск листа надбавок ФЛ FLOAT"
 
-    For col = 5 To 18
+        Set floatSheet = Ctl_FindSheet(wb, _
+            "Надбавки ФЛ float rub")
 
-        termDays(col) = LiqUL_ReadInt( _
-            ws.Cells(5, col), 1, 2147483647)
+    End If
 
-        For j = 5 To col - 1
+    If sendLiqUL Then
 
-            If termDays(col) = termDays(j) Then
+        stage = "Поиск листа ликвидности ЮЛ"
 
-                Err.Raise vbObjectError + 1004, , _
-                    "Повторяющийся срок: " & termDays(col)
+        Set liqUlSheet = Ctl_FindSheet(wb, _
+            "Ставка ликвидности депозиты ЮЛ")
 
-            End If
+        stage = "Проверка даты ставок ЮЛ"
 
-        Next j
+        If Not IsDate(liqUlSheet.Range("B2").Value) Then
 
-    Next col
-
-    '========================
-    ' Чтение ставок E6:R13
-    '========================
-
-    For r = 6 To 13
-
-        stage = "Проверка признаков в строке " & r
-
-        isPdr = LiqUL_ReadInt(ws.Cells(r, 2), 0, 1)
-        isFinanceLcr = LiqUL_ReadInt(ws.Cells(r, 3), 0, 1)
-        isFloatRate = LiqUL_ReadInt(ws.Cells(r, 4), 0, 1)
-
-        If seen(isPdr, isFinanceLcr, isFloatRate) Then
-
-            Err.Raise vbObjectError + 1005, , _
-                "Повторяющаяся комбинация признаков в строке " & r
+            Err.Raise vbObjectError + 2002, , _
+                "Некорректная дата в B2 листа ликвидности ЮЛ"
 
         End If
 
-        seen(isPdr, isFinanceLcr, isFloatRate) = True
-
-        For col = 5 To 18
-
-            stage = "Чтение ячейки " & ws.Cells(r, col).Address
-
-            rateValue = LiqUL_ReadRate(ws.Cells(r, col))
-
-            If Len(valuesSQL) > 0 Then
-                valuesSQL = valuesSQL & ","
-            End If
-
-            valuesSQL = valuesSQL & "(" & _
-                termDays(col) & "," & _
-                isPdr & "," & _
-                isFinanceLcr & "," & _
-                isFloatRate & "," & _
-                Trim$(Str$(rateValue)) & ")"
-
-            recordCount = recordCount + 1
-
-        Next col
-
-    Next r
-
-    If recordCount <> 112 Then
-
-        Err.Raise vbObjectError + 1006, , _
-            "Ожидается 112 записей. Получено: " & recordCount
+        liqDate = Format$(CDate(liqUlSheet.Range("B2").Value), _
+                         "dd.mm.yyyy")
 
     End If
 
     '========================
-    ' Подключение к БД
+    ' Основной текст
     '========================
 
-    stage = "Подключение к ALM_TEST"
+    mainText = "Роман, добрый день!" & vbCr & _
+               "Прикрепляю ставки на " & t & "."
 
-    Set conn = CreateObject("ADODB.Connection")
+    If Not anySelected Then
 
-    conn.ConnectionString = _
-        "Provider=SQLOLEDB;" & _
-        "Data Source=trading-db.ahml1.ru;" & _
-        "Initial Catalog=ALM_TEST;" & _
-        "Integrated Security=SSPI;"
+        mainText = mainText & vbCr & _
+            "Платы за ликвидность по пассивам ФЛ и ЮЛ, " & _
+            "а также платы за опциональность - сегодня не поменяются"
 
-    conn.Open
-    conn.CommandTimeout = 120
+    End If
 
     '========================
-    ' Проверка миграции таблицы
+    ' Outlook
     '========================
 
-    stage = "Проверка наличия IS_FLOATRATE в SQL"
+    stage = "Создание письма Outlook"
 
-    conn.Execute _
-        "IF COL_LENGTH(N'alm_history.liquidity_rates_v2'," & _
-        "N'IS_FLOATRATE') IS NULL " & _
-        "THROW 50020,N'Сначала выполните миграцию liquidity_rates_v2.',1;", _
-        , 128
+    Set OutApp = CreateObject("Outlook.Application")
+    Set OutMail = OutApp.CreateItem(0)
 
-    '========================
-    ' Формирование SQL
-    '========================
+    emailto = "roman.alekhin@domrf.ru;" & _
+              "aleksandr.lavrinenko@domrf.ru;" & _
+              "alina.borisova@domrf.ru"
 
-    stage = "Формирование SQL"
+    With OutMail
 
-    joinKey = "t.term=s.term " & _
-              "AND t.IS_PDR=s.IS_PDR " & _
-              "AND t.IS_FINANCE_LCR=s.IS_FINANCE_LCR " & _
-              "AND t.IS_FLOATRATE=s.IS_FLOATRATE "
+        .To = emailto
 
-    sql = "SET NOCOUNT ON; SET XACT_ABORT ON; "
-    sql = sql & "SET ANSI_NULLS ON; "
-    sql = sql & "SET ANSI_PADDING ON; "
-    sql = sql & "SET ANSI_WARNINGS ON; "
-    sql = sql & "SET ARITHABORT ON; "
-    sql = sql & "SET QUOTED_IDENTIFIER ON; "
-    sql = sql & "SET CONCAT_NULL_YIELDS_NULL ON; "
-    sql = sql & "SET NUMERIC_ROUNDABORT OFF; "
-    sql = sql & "SET IMPLICIT_TRANSACTIONS OFF; "
+        .CC = "olga.karnaukhova@domrf.ru;" & _
+              "rustam.garafiev@domrf.ru;" & _
+              "aleksandr.s.gusev@domrf.ru;" & _
+              "mark.makhmudov@domrf.ru"
 
-    sql = sql & "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; "
-    sql = sql & "BEGIN TRY BEGIN TRAN; "
+        .Subject = "ЕТС на " & t
 
-    sql = sql & "DECLARE @dt DATE=CONVERT(DATE,'" & dtFrom & "',112); "
-    sql = sql & "DECLARE @cur CHAR(3)='" & curCode & "'; "
-    sql = sql & "DECLARE @openEnd DATE=CONVERT(DATE,'44440101',112); "
+        .Display
 
-    sql = sql & "IF @dt>@openEnd "
-    sql = sql & "THROW 50021,N'Некорректная дата загрузки.',1; "
+    End With
+
+    stage = "Получение редактора письма"
+
+    Set wEditor = OutMail.GetInspector.WordEditor
+
+    Set wRange = wEditor.Range(0, 0)
 
     '========================
-    ' Исходные данные Excel
+    ' Приветствие
     '========================
 
-    sql = sql & "DECLARE @src TABLE ("
-    sql = sql & "term INT NOT NULL,"
-    sql = sql & "IS_PDR INT NOT NULL,"
-    sql = sql & "IS_FINANCE_LCR INT NOT NULL,"
-    sql = sql & "IS_FLOATRATE INT NOT NULL,"
-    sql = sql & "value FLOAT NOT NULL,"
-    sql = sql & "PRIMARY KEY(term,IS_PDR,IS_FINANCE_LCR,IS_FLOATRATE)); "
-
-    sql = sql & "INSERT INTO @src "
-    sql = sql & "(term,IS_PDR,IS_FINANCE_LCR,IS_FLOATRATE,value) "
-    sql = sql & "VALUES " & valuesSQL & "; "
+    wRange.InsertAfter mainText & vbCr & vbCr
+    wRange.Collapse 0
 
     '========================
-    ' Проверка пересечений
+    ' 1. RUB FIX — AH10
     '========================
 
-    sql = sql & "IF EXISTS (SELECT 1 "
-    sql = sql & "FROM alm_history.liquidity_rates_v2 t "
-    sql = sql & "JOIN @src s ON " & joinKey
-    sql = sql & "WHERE t.cur=@cur "
-    sql = sql & "AND @dt BETWEEN t.dt_from AND t.dt_to "
-    sql = sql & "GROUP BY t.term,t.IS_PDR,"
-    sql = sql & "t.IS_FINANCE_LCR,t.IS_FLOATRATE "
-    sql = sql & "HAVING COUNT_BIG(*)>1) "
-    sql = sql & "THROW 50022,N'Обнаружены пересекающиеся интервалы.',1; "
+    If sendMain Then
+
+        stage = "Вставка таблицы RUB"
+
+        Ctl_AppendBlock wRange, _
+            reportSheet.Range("AP43:AY44"), _
+            "установить следующие доплаты за ликвидность " & _
+            "по безопциональным вкладам ФЛ в рублях " & _
+            "с фиксированной ставкой (см. таблицу ниже):", _
+            firstBlock
+
+    End If
 
     '========================
-    ' Определение новых записей
+    ' 2. CNY — AK10
     '========================
 
-    sql = sql & "DECLARE @new TABLE ("
-    sql = sql & "term INT NOT NULL,"
-    sql = sql & "IS_PDR INT NOT NULL,"
-    sql = sql & "IS_FINANCE_LCR INT NOT NULL,"
-    sql = sql & "IS_FLOATRATE INT NOT NULL,"
-    sql = sql & "value FLOAT NOT NULL,"
-    sql = sql & "dt_to DATE NOT NULL,"
-    sql = sql & "PRIMARY KEY(term,IS_PDR,IS_FINANCE_LCR,IS_FLOATRATE)); "
+    If sendCNY Then
 
-    sql = sql & "INSERT INTO @new "
-    sql = sql & "SELECT s.term,s.IS_PDR,s.IS_FINANCE_LCR,"
-    sql = sql & "s.IS_FLOATRATE,s.value,"
-    sql = sql & "ISNULL(DATEADD(DAY,-1,n.next_dt),@openEnd) "
-    sql = sql & "FROM @src s "
-    sql = sql & "OUTER APPLY ("
-    sql = sql & "SELECT MIN(t.dt_from) AS next_dt "
-    sql = sql & "FROM alm_history.liquidity_rates_v2 t "
-    sql = sql & "WHERE " & joinKey
-    sql = sql & "AND t.cur=@cur AND t.dt_from>@dt) n "
-    sql = sql & "WHERE NOT EXISTS ("
-    sql = sql & "SELECT 1 "
-    sql = sql & "FROM alm_history.liquidity_rates_v2 t "
-    sql = sql & "WHERE " & joinKey
-    sql = sql & "AND t.cur=@cur AND t.dt_from=@dt); "
+        stage = "Вставка таблицы CNY"
+
+        Ctl_AppendBlock wRange, _
+            reportSheet.Range("BB43:BK44"), _
+            "установить следующие доплаты за ликвидность " & _
+            "по всем вкладам ФЛ в юанях (см. таблицу ниже):", _
+            firstBlock
+
+    End If
 
     '========================
-    ' Обновление существующей даты
+    ' 3. USD — AN10
     '========================
 
-    sql = sql & "UPDATE t SET "
-    sql = sql & "value=s.value,load_dt=GETDATE() "
-    sql = sql & "FROM alm_history.liquidity_rates_v2 t "
-    sql = sql & "JOIN @src s ON " & joinKey
-    sql = sql & "WHERE t.cur=@cur AND t.dt_from=@dt; "
+    If sendUSD Then
+
+        stage = "Вставка таблицы USD"
+
+        Ctl_AppendBlock wRange, _
+            reportSheet.Range("BM43:BV44"), _
+            "установить следующие доплаты за ликвидность " & _
+            "по всем вкладам ФЛ в долларах США (см. таблицу ниже):", _
+            firstBlock
+
+    End If
 
     '========================
-    ' Закрытие предыдущих периодов
+    ' 4. Опции ФЛ FIX — AH12
     '========================
 
-    sql = sql & "UPDATE t SET dt_to=DATEADD(DAY,-1,@dt) "
-    sql = sql & "FROM alm_history.liquidity_rates_v2 t "
-    sql = sql & "JOIN @new s ON " & joinKey
-    sql = sql & "WHERE t.cur=@cur "
-    sql = sql & "AND t.dt_from<@dt AND t.dt_to>=@dt; "
+    If sendOptions Then
+
+        stage = "Вставка таблицы опций ФЛ FIX"
+
+        optText = "установить платы за опции по вкладам ФЛ " & _
+                  "с фиксированной ставкой"
+
+        If optCur <> "" Then
+
+            optText = optText & " в валюте " & optCur
+
+        End If
+
+        optText = optText & " (см. таблицу ниже):"
+
+        Ctl_AppendBlock wRange, _
+            optSheet.Range("A5:J7"), _
+            optText, _
+            firstBlock
+
+    End If
 
     '========================
-    ' Вставка новых записей
+    ' 5. Компоненты ФЛ FLOAT — AL13
     '========================
 
-    sql = sql & "INSERT INTO alm_history.liquidity_rates_v2 ("
-    sql = sql & "dt_from,dt_to,term,cur,IS_PDR,"
-    sql = sql & "IS_FINANCE_LCR,IS_FLOATRATE,value,load_dt) "
+    If sendFloat Then
 
-    sql = sql & "SELECT @dt,s.dt_to,s.term,@cur,s.IS_PDR,"
-    sql = sql & "s.IS_FINANCE_LCR,s.IS_FLOATRATE,s.value,GETDATE() "
-    sql = sql & "FROM @new s; "
+        stage = "Вставка таблицы ФЛ FLOAT"
 
-    '========================
-    ' Проверка результата
-    '========================
+        Ctl_AppendBlock wRange, _
+            floatSheet.Range("A5:K8"), _
+            "изменить компоненты трансфертного ценообразования " & _
+            "вкладов ФЛ с плавающей ставкой (см. таблицу ниже):", _
+            firstBlock
 
-    sql = sql & "IF (SELECT COUNT_BIG(*) "
-    sql = sql & "FROM alm_history.liquidity_rates_v2 t "
-    sql = sql & "JOIN @src s ON " & joinKey
-    sql = sql & "WHERE t.cur=@cur AND t.dt_from=@dt "
-    sql = sql & "AND t.dt_to>=@dt AND t.value=s.value) "
-    sql = sql & "<>(SELECT COUNT_BIG(*) FROM @src) "
-    sql = sql & "THROW 50023,N'Не совпадает количество или значение ставок.',1; "
-
-    sql = sql & "IF EXISTS (SELECT 1 "
-    sql = sql & "FROM @src s "
-    sql = sql & "LEFT JOIN alm_history.liquidity_rates_v2 t "
-    sql = sql & "ON " & joinKey
-    sql = sql & "AND t.cur=@cur "
-    sql = sql & "AND @dt BETWEEN t.dt_from AND t.dt_to "
-    sql = sql & "GROUP BY s.term,s.IS_PDR,"
-    sql = sql & "s.IS_FINANCE_LCR,s.IS_FLOATRATE "
-    sql = sql & "HAVING COUNT(t.id)<>1) "
-    sql = sql & "THROW 50024,N'Нарушена уникальность действующих ставок.',1; "
+    End If
 
     '========================
-    ' Завершение транзакции
+    ' 6. Ликвидность ЮЛ/ФО — AH14
     '========================
 
-    sql = sql & "COMMIT TRAN; END TRY "
-    sql = sql & "BEGIN CATCH "
-    sql = sql & "IF XACT_STATE()<>0 ROLLBACK TRAN; "
-    sql = sql & "THROW; END CATCH;"
+    If sendLiqUL Then
 
-    '========================
-    ' Выполнение SQL
-    '========================
+        stage = "Вставка таблицы ликвидности ЮЛ FIX/FLOAT"
 
-    stage = "Загрузка в liquidity_rates_v2"
+        Ctl_AppendBlock wRange, _
+            liqUlSheet.Range("A5:R13"), _
+            "установить с " & liqDate & _
+            " следующие платы за ликвидность депозитов ЮЛ/ФО " & _
+            "в зависимости от типа процентной ставки " & _
+            "(фиксированная/плавающая) и наличия права " & _
+            "досрочного расторжения/НСО (см. таблицу ниже):", _
+            firstBlock
 
-    conn.Execute sql, , 128
+    End If
 
     GoTo Cleanup
 
@@ -363,14 +314,20 @@ Cleanup:
 
     On Error Resume Next
 
-    If Not conn Is Nothing Then
-        If conn.State <> 0 Then conn.Close
-    End If
-
-    Set conn = Nothing
-    Set ws = Nothing
-
+    Application.CutCopyMode = False
     Application.ScreenUpdating = oldScreenUpdating
+
+    Set reportSheet = Nothing
+    Set optSheet = Nothing
+    Set liqUlSheet = Nothing
+    Set floatSheet = Nothing
+    Set formatSheet = Nothing
+
+    Set wRange = Nothing
+    Set wEditor = Nothing
+    Set OutMail = Nothing
+    Set OutApp = Nothing
+    Set wb = Nothing
 
     On Error GoTo 0
 
@@ -378,92 +335,96 @@ Cleanup:
 
         MsgBox errorText, vbCritical
 
-    Else
-
-        MsgBox "liquidity_rates_v2 успешно импортированы!" & _
-               vbCrLf & "Валюта: " & curCode & _
-               vbCrLf & "Обработано записей: " & recordCount & _
-               vbCrLf & "FIX: 56" & _
-               vbCrLf & "FLOAT: 56", vbInformation
-
     End If
 
 End Sub
 
 
-Private Function LiqUL_ReadInt( _
-    ByVal cell As Range, _
-    ByVal minValue As Long, _
-    ByVal maxValue As Long) As Long
+Private Sub Ctl_AppendBlock( _
+    ByVal wRange As Object, _
+    ByVal tableRange As Range, _
+    ByVal blockText As String, _
+    ByRef firstBlock As Boolean)
+
+    Dim prefix As String
+    Dim endPos As Long
+    Dim tableEnd As Long
+
+    If firstBlock Then
+
+        prefix = "Прошу "
+
+    Else
+
+        prefix = "Также прошу "
+
+    End If
+
+    wRange.InsertAfter prefix & blockText & vbCr
+    wRange.Collapse 0
+
+    tableRange.Copy
+
+    wRange.Paste
+
+    endPos = wRange.End
+
+    If wRange.Tables.Count > 0 Then
+
+        tableEnd = wRange.Tables(wRange.Tables.Count).Range.End
+
+        If tableEnd > endPos Then
+
+            endPos = tableEnd
+
+        End If
+
+    End If
+
+    wRange.SetRange endPos, endPos
+
+    wRange.InsertAfter vbCr & vbCr
+    wRange.Collapse 0
+
+    firstBlock = False
+
+End Sub
+
+
+Private Function Ctl_ReadFlag( _
+    ByVal cell As Range) As Boolean
 
     Dim v As Variant
-    Dim d As Double
 
-    v = cell.Value2
+    On Error GoTo BadFlag
 
-    If IsError(v) Then GoTo BadValue
-    If Len(Trim$(CStr(v))) = 0 Then GoTo BadValue
-    If Not IsNumeric(v) Then GoTo BadValue
+    v = cell.Value
 
-    d = CDbl(v)
+    If IsError(v) Then GoTo BadFlag
 
-    If d <> Fix(d) Then GoTo BadValue
-    If d < minValue Or d > maxValue Then GoTo BadValue
+    If Len(Trim$(CStr(v))) = 0 Then
 
-    LiqUL_ReadInt = CLng(d)
+        Ctl_ReadFlag = False
 
-    Exit Function
+    Else
 
-BadValue:
+        Ctl_ReadFlag = CBool(v)
 
-    Err.Raise vbObjectError + 1010, , _
-        "Некорректное целое значение в " & cell.Address
-
-End Function
-
-
-Private Function LiqUL_ReadRate( _
-    ByVal cell As Range) As Double
-
-    Dim s As String
-
-    On Error GoTo BadRate
-
-    If IsError(cell.Value2) Then GoTo BadRate
-
-    s = Trim$(cell.Text)
-
-    s = Replace(s, " ", "")
-    s = Replace(s, ChrW(160), "")
-    s = Replace(s, ChrW(8239), "")
-    s = Replace(s, ChrW(&H2212), "-")
-
-    If Len(s) < 2 Then GoTo BadRate
-    If Right$(s, 1) <> "%" Then GoTo BadRate
-
-    s = Left$(s, Len(s) - 1)
-    s = Replace(s, ",", ".")
-
-    If Len(s) = 0 Then GoTo BadRate
-    If InStr(s, "%") > 0 Then GoTo BadRate
-
-    LiqUL_ReadRate = _
-        Application.WorksheetFunction.NumberValue(s, ".", " ") / 100#
+    End If
 
     Exit Function
 
-BadRate:
+BadFlag:
 
     On Error GoTo 0
 
-    Err.Raise vbObjectError + 1011, , _
-        "Некорректная ставка в " & cell.Address & _
-        ". Ожидается значение в процентах."
+    Err.Raise vbObjectError + 2010, , _
+        "Некорректное значение флажка " & cell.Address
 
 End Function
 
 
-Private Function LiqUL_FindSheet( _
+Private Function Ctl_FindSheet( _
     ByVal wb As Workbook, _
     ByVal sheetName As String) As Worksheet
 
@@ -476,13 +437,13 @@ Private Function LiqUL_FindSheet( _
 
         If StrComp(ws.Name, sheetName, vbTextCompare) = 0 Then
 
-            Set LiqUL_FindSheet = ws
+            Set Ctl_FindSheet = ws
             Exit Function
 
         End If
 
-        If LiqUL_NormalizeName(ws.Name) = _
-           LiqUL_NormalizeName(sheetName) Then
+        If Ctl_NormalizeName(ws.Name) = _
+           Ctl_NormalizeName(sheetName) Then
 
             matches = matches + 1
             Set matched = ws
@@ -495,7 +456,7 @@ Private Function LiqUL_FindSheet( _
 
     If matches = 1 Then
 
-        Set LiqUL_FindSheet = matched
+        Set Ctl_FindSheet = matched
 
     ElseIf matches > 1 Then
 
@@ -514,7 +475,7 @@ Private Function LiqUL_FindSheet( _
 End Function
 
 
-Private Function LiqUL_NormalizeName( _
+Private Function Ctl_NormalizeName( _
     ByVal s As String) As String
 
     s = LCase$(s)
@@ -523,6 +484,6 @@ Private Function LiqUL_NormalizeName( _
     s = Replace(s, ChrW(8239), "")
     s = Replace(s, vbTab, "")
 
-    LiqUL_NormalizeName = s
+    Ctl_NormalizeName = s
 
 End Function
