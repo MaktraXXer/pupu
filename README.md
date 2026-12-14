@@ -1,284 +1,265 @@
-Option Explicit
+USE [ALM_TEST];
+GO
 
-Sub sendControlling()
+SET XACT_ABORT ON;
 
-    Dim reportSheet As Worksheet
-    Dim optSheet As Worksheet
-    Dim liqUlSheet As Worksheet
-    Dim floatSheet As Worksheet
+BEGIN TRY
+    BEGIN TRAN;
 
-    Dim OutApp As Object
-    Dim OutMail As Object
-    Dim wEditor As Object
-    Dim sel As Object
+    IF OBJECT_ID(
+        N'[alm_history].[liquidity_rates_v2_bcp_14.12.26]',
+        N'U'
+    ) IS NOT NULL
+        THROW 50001, N'Резервная таблица уже существует.', 1;
 
-    Dim t As String
-    Dim emailto As String
-    Dim mainText As String
-    Dim optText As String
-    Dim optCur As String
-    Dim liqDate As String
+    DECLARE @SourceCount BIGINT;
 
-    Dim sendMain As Boolean
-    Dim sendCNY As Boolean
-    Dim sendUSD As Boolean
-    Dim sendOptions As Boolean
-    Dim sendLiqUL As Boolean
-    Dim sendFloat As Boolean
+    SELECT @SourceCount = COUNT_BIG(*)
+    FROM [alm_history].[liquidity_rates_v2]
+    WITH (TABLOCKX, HOLDLOCK);
 
-    Dim anySelected As Boolean
-    Dim firstBlock As Boolean
-
-    On Error GoTo ErrorHandler
-
-    Application.ScreenUpdating = False
-
-    Set reportSheet = Worksheets("Шаблон")
-
-    t = Format(reportSheet.Range("B2").Value, "DD.MM.YYYY")
-
-    '========================
-    ' Флаги
-    '========================
-
-    With Worksheets("Формат для отправок")
-
-        sendMain = CBool(.Range("AH10").Value)
-        sendCNY = CBool(.Range("AK10").Value)
-        sendUSD = CBool(.Range("AN10").Value)
-        sendOptions = CBool(.Range("AH12").Value)
-        sendLiqUL = CBool(.Range("AH14").Value)
-        sendFloat = CBool(.Range("AL13").Value)
-
-    End With
-
-    anySelected = sendMain Or sendCNY Or sendUSD Or _
-                  sendOptions Or sendLiqUL Or sendFloat
-
-    firstBlock = True
-
-    '========================
-    ' Листы
-    '========================
-
-    If sendOptions Then
-        Set optSheet = Worksheets("Опции вклады ФЛ в любойвалюте")
-    End If
-
-    If sendLiqUL Then
-        Set liqUlSheet = Worksheets("Ставка ликвидностидепозиты ЮЛ")
-    End If
-
-    If sendFloat Then
-        Set floatSheet = Worksheets("Надбавки ФЛ float rub")
-    End If
-
-    '========================
-    ' Основной текст
-    '========================
-
-    mainText = "Роман, добрый день!" & vbCrLf & _
-               "Прикрепляю ставки на " & t & "."
-
-    If Not anySelected Then
-
-        mainText = mainText & vbCrLf & _
-            "Платы за ликвидность по пассивам ФЛ и ЮЛ, " & _
-            "а также платы за опциональность - сегодня не поменяются"
-
-    End If
-
-    '========================
-    ' Outlook
-    '========================
-
-    Set OutApp = CreateObject("Outlook.Application")
-    Set OutMail = OutApp.CreateItem(0)
-
-    emailto = "roman.alekhin@domrf.ru;aleksandr.lavrinenko@domrf.ru;alina.borisova@domrf.ru"
-
-    With OutMail
-
-        .To = emailto
-        .CC = "olga.karnaukhova@domrf.ru; rustam.garafiev@domrf.ru; aleksandr.s.gusev@domrf.ru; mark.makhmudov@domrf.ru"
-        .Subject = "ЕТС на " & t
-        .Display
-
-    End With
-
-    Set wEditor = OutMail.GetInspector.WordEditor
-    Set sel = wEditor.Application.Selection
-
-    sel.TypeText mainText
-    sel.TypeParagraph
-    sel.TypeParagraph
-
-    '========================
-    ' 1. RUB
-    '========================
-
-    If sendMain Then
-
-        AppendControllingBlock sel, _
-            reportSheet.Range("AP43:AY44"), _
-            "установить следующие доплаты за ликвидность " & _
-            "по безопциональным вкладам ФЛ в рублях " & _
-            "с фиксированной ставкой (см. таблицу ниже):", _
-            firstBlock
-
-    End If
-
-    '========================
-    ' 2. CNY
-    '========================
-
-    If sendCNY Then
-
-        AppendControllingBlock sel, _
-            reportSheet.Range("BB43:BK44"), _
-            "установить следующие доплаты за ликвидность " & _
-            "по всем вкладам ФЛ в юанях (см. таблицу ниже):", _
-            firstBlock
-
-    End If
-
-    '========================
-    ' 3. USD
-    '========================
-
-    If sendUSD Then
-
-        AppendControllingBlock sel, _
-            reportSheet.Range("BM43:BV44"), _
-            "установить следующие доплаты за ликвидность " & _
-            "по всем вкладам ФЛ в долларах США (см. таблицу ниже):", _
-            firstBlock
-
-    End If
-
-    '========================
-    ' 4. Опции ФЛ FIX
-    '========================
-
-    If sendOptions Then
-
-        optCur = Trim(CStr(optSheet.Range("B1").Value))
-
-        If optCur <> "" Then
-
-            optText = "установить платы за опции по вкладам ФЛ " & _
-                      "с фиксированной ставкой в валюте " & _
-                      optCur & " (см. таблицу ниже):"
-
-        Else
-
-            optText = "установить платы за опции по вкладам ФЛ " & _
-                      "(см. таблицу ниже):"
-
-        End If
-
-        AppendControllingBlock sel, _
-            optSheet.Range("A5:J7"), _
-            optText, _
-            firstBlock
-
-    End If
-
-    '========================
-    ' 5. Компоненты ФЛ FLOAT
-    '========================
-
-    If sendFloat Then
-
-        AppendControllingBlock sel, _
-            floatSheet.Range("A5:K8"), _
-            "изменить компоненты трансфертного ценообразования " & _
-            "вкладов ФЛ с плавающей ставкой (см. таблицу ниже):", _
-            firstBlock, True
-
-    End If
-
-    '========================
-    ' 6. Ликвидность ЮЛ
-    '========================
-
-    If sendLiqUL Then
-
-        liqDate = Trim(CStr(liqUlSheet.Range("B2").Value))
-
-        AppendControllingBlock sel, _
-            liqUlSheet.Range("A5:Q9"), _
-            "установить платы за ликвидность депозитов ЮЛ/ФО " & _
-            "(действующие как для фикс. так и для float значений) " & _
-            "в зависимости от права досрочного расторжения/НСО, " & _
-            "которые начнут действовать с " & liqDate & _
-            " (см. таблицу ниже):", _
-            firstBlock
-
-    End If
-
-Cleanup:
-
-    Application.ScreenUpdating = True
-
-    Set reportSheet = Nothing
-    Set optSheet = Nothing
-    Set liqUlSheet = Nothing
-    Set floatSheet = Nothing
-    Set OutApp = Nothing
-    Set OutMail = Nothing
-    Set wEditor = Nothing
-    Set sel = Nothing
-
-    Exit Sub
-
-ErrorHandler:
-
-    MsgBox "Ошибка №" & Err.Number & ": " & Err.Description, vbCritical
-
-    GoTo Cleanup
-
-End Sub
-
-
-Private Sub AppendControllingBlock( _
-    ByVal sel As Object, _
-    ByVal tableRange As Range, _
-    ByVal blockText As String, _
-    ByRef firstBlock As Boolean, _
-    Optional ByVal usePlural As Boolean = False)
-
-    Dim prefix As String
-
-    If usePlural Then
-
-        If firstBlock Then
-            prefix = "Просим вас "
-        Else
-            prefix = "Также просим вас "
-        End If
-
-    Else
-
-        If firstBlock Then
-            prefix = "Прошу "
-        Else
-            prefix = "Также прошу "
-        End If
-
-    End If
-
-    sel.TypeText prefix & blockText
-    sel.TypeParagraph
-
-    tableRange.Worksheet.Activate
-    tableRange.Copy
-
-    sel.Paste
-    sel.Collapse 0
-    sel.TypeParagraph
-    sel.TypeParagraph
-
-    firstBlock = False
-
-End Sub
+    SELECT
+        [id],
+        [dt_from],
+        [dt_to],
+        [term],
+        [cur],
+        [IS_PDR],
+        [IS_FINANCE_LCR],
+        [value],
+        [load_dt]
+    INTO [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+    FROM [alm_history].[liquidity_rates_v2];
+
+    ALTER TABLE [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+    ADD CONSTRAINT [PK_liquidity_rates_v2_bcp_20261214]
+        PRIMARY KEY CLUSTERED ([id]);
+
+    ALTER TABLE [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+    ADD CONSTRAINT [DF_liquidity_rates_v2_bcp_20261214_dt_to]
+        DEFAULT ('4444-01-01') FOR [dt_to];
+
+    ALTER TABLE [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+    ADD CONSTRAINT [DF_liquidity_rates_v2_bcp_20261214_load_dt]
+        DEFAULT (GETDATE()) FOR [load_dt];
+
+    IF @SourceCount <> (
+        SELECT COUNT_BIG(*)
+        FROM [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+    )
+        THROW 50002, N'Количество записей не совпадает.', 1;
+
+    COMMIT TRAN;
+
+    SELECT
+        @SourceCount AS SourceRows,
+        COUNT_BIG(*) AS BackupRows
+    FROM [alm_history].[liquidity_rates_v2_bcp_14.12.26];
+
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0
+        ROLLBACK TRAN;
+
+    THROW;
+END CATCH;
+
+
+
+--------
+
+USE [ALM_TEST];
+GO
+
+SET XACT_ABORT ON;
+
+BEGIN TRY
+    BEGIN TRAN;
+
+    IF OBJECT_ID(
+        N'[alm_history].[liquidity_rates_v2_bcp_14.12.26]',
+        N'U'
+    ) IS NULL
+        THROW 50003, N'Резервная таблица не найдена.', 1;
+
+    DECLARE @OriginalCount BIGINT;
+    DECLARE @BackupCount BIGINT;
+
+    SELECT @OriginalCount = COUNT_BIG(*)
+    FROM [alm_history].[liquidity_rates_v2]
+    WITH (TABLOCKX, HOLDLOCK);
+
+    IF COL_LENGTH(
+        'alm_history.liquidity_rates_v2',
+        'IS_FLOATRATE'
+    ) IS NOT NULL
+        THROW 50004, N'Поле IS_FLOATRATE уже существует.', 1;
+
+    SELECT @BackupCount = COUNT_BIG(*)
+    FROM [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+    WITH (TABLOCK, HOLDLOCK);
+
+    IF @OriginalCount <> @BackupCount
+        THROW 50005, N'Количество записей отличается от резервной копии.', 1;
+
+    IF EXISTS (
+        SELECT
+            id, dt_from, dt_to, term, cur,
+            IS_PDR, IS_FINANCE_LCR, value, load_dt
+        FROM [alm_history].[liquidity_rates_v2]
+
+        EXCEPT
+
+        SELECT
+            id, dt_from, dt_to, term, cur,
+            IS_PDR, IS_FINANCE_LCR, value, load_dt
+        FROM [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+    )
+        THROW 50006, N'Содержимое таблицы отличается от резервной копии.', 1;
+
+    IF EXISTS (
+        SELECT 1
+        FROM [alm_history].[liquidity_rates_v2]
+        GROUP BY
+            dt_from,
+            term,
+            cur,
+            IS_PDR,
+            IS_FINANCE_LCR
+        HAVING COUNT_BIG(*) > 1
+    )
+        THROW 50007, N'В исходной таблице обнаружены дубликаты.', 1;
+
+    ALTER TABLE [alm_history].[liquidity_rates_v2]
+        ADD [IS_FLOATRATE] INT NULL;
+
+    EXEC sys.sp_executesql N'
+
+        UPDATE [alm_history].[liquidity_rates_v2]
+        SET [IS_FLOATRATE] = 0;
+
+        ALTER TABLE [alm_history].[liquidity_rates_v2]
+            ALTER COLUMN [IS_FLOATRATE] INT NOT NULL;
+
+        INSERT INTO [alm_history].[liquidity_rates_v2] (
+            dt_from,
+            dt_to,
+            term,
+            cur,
+            IS_PDR,
+            IS_FINANCE_LCR,
+            IS_FLOATRATE,
+            value,
+            load_dt
+        )
+        SELECT
+            dt_from,
+            dt_to,
+            term,
+            cur,
+            IS_PDR,
+            IS_FINANCE_LCR,
+            1,
+            value,
+            load_dt
+        FROM [alm_history].[liquidity_rates_v2_bcp_14.12.26];
+
+        ALTER TABLE [alm_history].[liquidity_rates_v2]
+        ADD CONSTRAINT [CK_liquidity_rates_v2_IS_FLOATRATE]
+            CHECK (IS_FLOATRATE IN (0, 1));
+
+        CREATE UNIQUE NONCLUSTERED INDEX
+            [UX_liquidity_rates_v2_key]
+        ON [alm_history].[liquidity_rates_v2] (
+            cur,
+            term,
+            IS_PDR,
+            IS_FINANCE_LCR,
+            IS_FLOATRATE,
+            dt_from
+        );
+
+        IF (
+            SELECT COUNT_BIG(*)
+            FROM [alm_history].[liquidity_rates_v2]
+        ) <> @OriginalCount * 2
+            THROW 50008, N''Общее количество записей не удвоилось.'', 1;
+
+        IF (
+            SELECT COUNT_BIG(*)
+            FROM [alm_history].[liquidity_rates_v2]
+            WHERE IS_FLOATRATE = 0
+        ) <> @OriginalCount
+            THROW 50009, N''Некорректное количество FIX-записей.'', 1;
+
+        IF (
+            SELECT COUNT_BIG(*)
+            FROM [alm_history].[liquidity_rates_v2]
+            WHERE IS_FLOATRATE = 1
+        ) <> @OriginalCount
+            THROW 50010, N''Некорректное количество FLOAT-записей.'', 1;
+
+        IF EXISTS (
+            SELECT
+                id, dt_from, dt_to, term, cur,
+                IS_PDR, IS_FINANCE_LCR, value, load_dt
+            FROM [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+
+            EXCEPT
+
+            SELECT
+                id, dt_from, dt_to, term, cur,
+                IS_PDR, IS_FINANCE_LCR, value, load_dt
+            FROM [alm_history].[liquidity_rates_v2]
+            WHERE IS_FLOATRATE = 0
+        )
+            THROW 50011, N''Нарушена исходная история FIX.'', 1;
+
+        IF EXISTS (
+            SELECT
+                dt_from, dt_to, term, cur,
+                IS_PDR, IS_FINANCE_LCR, value, load_dt
+            FROM [alm_history].[liquidity_rates_v2_bcp_14.12.26]
+
+            EXCEPT
+
+            SELECT
+                dt_from, dt_to, term, cur,
+                IS_PDR, IS_FINANCE_LCR, value, load_dt
+            FROM [alm_history].[liquidity_rates_v2]
+            WHERE IS_FLOATRATE = 1
+        )
+            THROW 50012, N''Нарушена исходная история FLOAT.'', 1;
+
+    ',
+    N'@OriginalCount BIGINT',
+    @OriginalCount = @OriginalCount;
+
+    COMMIT TRAN;
+
+    EXEC sys.sp_executesql N'
+        SELECT
+            IS_FLOATRATE,
+            COUNT_BIG(*) AS RowCount
+        FROM [alm_history].[liquidity_rates_v2]
+        GROUP BY IS_FLOATRATE
+        ORDER BY IS_FLOATRATE;
+    ';
+
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0
+        ROLLBACK TRAN;
+
+    THROW;
+END CATCH;
+
+SELECT
+    cur,
+    IS_FLOATRATE,
+    COUNT_BIG(*) AS RowCount,
+    MIN(dt_from) AS MinDate,
+    MAX(dt_from) AS MaxDate
+FROM ALM_TEST.alm_history.liquidity_rates_v2
+GROUP BY cur, IS_FLOATRATE
+ORDER BY cur, IS_FLOATRATE;
