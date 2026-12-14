@@ -1,13 +1,3 @@
-SELECT *
-FROM ALM_TEST.reports.fn_NewAttractionVolumes_forDimaMASS_Weekly_PQ
-(
-    '20261209', 1, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT
-)
-ORDER BY Segment;
+=COUNTIFS('Прогнозы нормативов'!$L$2:$L$1310,">="&todaydate,'Прогнозы нормативов'!$L$2:$L$1310,"<"&todaydate+F43,'Прогнозы нормативов'!$N$2:$N$1310,"НЧСФ")
 
-SELECT *
-FROM ALM_TEST.reports.fn_NewAttractionVolumes_forDimaPRIVATE_Weekly_PQ
-(
-    '20261209', 1, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT
-)
-ORDER BY Segment;
+=COUNTIFS('Прогнозы нормативов'!$L$2:$L$1310,">="&todaydate,'Прогнозы нормативов'!$L$2:$L$1310,"<"&todaydate+F43,'Прогнозы нормативов'!$N$2:$N$1310,"<>НЧСФ")
