@@ -1,338 +1,629 @@
-/* ===============================================================
-   NS-forecast — Monolith (FIX-promo-roll, prod_id = 654)
-   ЧАСТЬ 1
-   =============================================================== */
 USE ALM_TEST;
 SET NOCOUNT ON;
 
-/* ---------- ПАРАМЕТРЫ ---------- */
-DECLARE
-    @Scenario   tinyint      = 1,
-    @Anchor     date         = '2026-12-12',
-    @HorizonTo  date         = '2027-04-30',
-    @BaseRate   decimal(9,4) = 0.0450,      -- ставканаbase_day (EOM)
-    @UseFixedPromoFromNextMonth bit = 0,    -- фикс-промо в мес. после якоря
-    @UseHardPromoSpread        bit = 0;     -- жёсткий спред вместо расчётного
-DECLARE @FixedPromoStart date = DATEADD(day,1,EOMONTH(@Anchor));
-DECLARE @FixedPromoEnd   date = DATEADD(month,1,@FixedPromoStart);
-DECLARE @HardSpreadStart date = @Anchor;
+DECLARE @ReportDate date = '20261130';
+DECLARE @OpenFrom date = '20261101';
+DECLARE @OpenTo date = '20261130';
+DECLARE @PrevFrom date = DATEADD(month,-1,@OpenFrom);
 
-/* Ручная ставка только первого промоцикла */
-DECLARE @ManualConID bigint = 32087877;
-DECLARE @ManualRate decimal(9,4) = 0.1450;
+DROP TABLE IF EXISTS #nov_base;
+DROP TABLE IF EXISTS #nov_history;
+DROP TABLE IF EXISTS #nov_prior;
+DROP TABLE IF EXISTS #nov_result;
 
-/* ---------- Ключевая ставка (TERM=1) ---------- */
-IF OBJECT_ID('tempdb..#key') IS NOT NULL DROP TABLE #key;
-SELECT DT_REP, KEY_RATE
-INTO   #key
-FROM   WORK.ForecastKey_Cache_Scen
-WHERE  Scenario=@Scenario AND TERM=1
-  AND  DT_REP BETWEEN @Anchor AND @HorizonTo;
-DECLARE
-    @PromoRate_DChbo  decimal(9,4) = 0.1360,
-   @PromoRate_Retail decimal(9,4) = 0.1340;
-DECLARE @KeyAtAnchor decimal(9,4);
-SELECT @KeyAtAnchor = KEY_RATE FROM #key WHERE DT_REP=@Anchor;
-DECLARE
-    @Spread_DChbo  decimal(9,4) = @PromoRate_DChbo  - @KeyAtAnchor,
-    @Spread_Retail decimal(9,4) = @PromoRate_Retail - @KeyAtAnchor;
-DECLARE
-    @HardSpread_DChbo  decimal(9,4) = -0.0030,
-    @HardSpread_Retail decimal(9,4) = -0.0040;
 
-/* ---------- Снапшот договоров к якорю + нулевые ---------- */
-DECLARE
-    @OpenFrom date = DATEFROMPARTS(YEAR(DATEADD(month,-1,@Anchor)), MONTH(DATEADD(month,-1,@Anchor)), 1),
-    @OpenTo   date = EOMONTH(@Anchor);
-IF OBJECT_ID('tempdb..#bal_src') IS NOT NULL DROP TABLE #bal_src;
+/* 1. Вклады масс-сегмента */
+
 SELECT
-    t.dt_rep,
-    CAST(t.dt_open  AS date)          AS dt_open,
-    CAST(t.dt_close AS date)          AS dt_close,
-    CAST(t.con_id   AS bigint)        AS con_id,
-    CAST(t.cli_id   AS bigint)        AS cli_id,
-    CAST(t.prod_id  AS int)           AS prod_id,
-    CAST(t.out_rub  AS decimal(20,2)) AS out_rub,
-    CAST(t.rate_con AS decimal(9,4))  AS rate_balance,
-    t.rate_con_src,
-    t.TSEGMENTNAME,
-    CAST(r.rate     AS decimal(9,4))  AS rate_liq
-INTO #bal_src
-FROM alm.ALM.vw_balance_rest_all t WITH (NOLOCK)
-OUTER APPLY
-(
+    v.con_id,
+    v.cli_id,
+    CAST(v.dt_open AS date) AS dt_open,
+    v.prod_name_res,
+    v.termdays,
+    v.rate_con,
+    v.conv,
+    CAST(v.out_rub AS decimal(24,2)) AS out_rub,
+
+    f.is_fu,
+
+    CASE
+        WHEN f.is_fu = 1
+          OR v.prod_name_res IN (
+              N'ДОМа надёжно',
+              N'Всё в ДОМ'
+          )
+        THEN 1 ELSE 0
+    END AS is_mp,
+
+    CASE
+        WHEN v.prod_id = 347
+          OR v.prod_name_res = N'Российский Капитал VIP'
+        THEN 1 ELSE 0
+    END AS is_advance,
+
+    CASE
+        WHEN v.termdays BETWEEN 45 AND 70
+         AND ISNULL(v.conv,'AT_THE_END') = 'AT_THE_END'
+         AND ABS(v.rate_con - 0.1500) <= 0.0005
+        THEN 1 ELSE 0
+    END AS special_2m,
+
+    CASE WHEN ISNULL(TRY_CAST(a.[Нов] AS int),0) = 1
+         THEN 1 ELSE 0 END AS is_nov,
+
+    CASE WHEN ISNULL(TRY_CAST(a.[НДМ] AS int),0) = 1
+           OR ISNULL(TRY_CAST(a.[НДП] AS int),0) = 1
+         THEN 1 ELSE 0 END AS is_nd,
+
+    CASE WHEN ISNULL(TRY_CAST(a.[Пнс] AS int),0) = 1
+           OR ISNULL(TRY_CAST(a.[Мпл] AS int),0) = 1
+         THEN 1 ELSE 0 END AS is_pns_mpl,
+
+    CASE WHEN ISNULL(TRY_CAST(a.[От1] AS int),0) = 1
+           OR ISNULL(TRY_CAST(a.[Пк2] AS int),0) = 1
+         THEN 1 ELSE 0 END AS is_retention,
+
+    ISNULL(d.dict_match,0) AS dict_match
+
+INTO #nov_base
+
+FROM ALM.ALM.vw_balance_rest_all v WITH (NOLOCK)
+
+CROSS APPLY (
+    SELECT CASE
+        WHEN v.prod_name_res IN (
+            N'Надёжный',
+            N'Надёжный VIP',
+            N'Надёжный премиум',
+            N'Надёжныйпромо',
+            N'Надёжный промо',
+            N'Надёжный старт',
+            N'Надёжный T2',
+            N'Надёжный Т2',
+            N'Надёжный Мегафон',
+            N'Надёжныйпрайм',
+            N'Надёжный прайм',
+            N'Надёжный процент',
+            N'Надёжныйпроцент',
+            N'Могучий'
+        )
+        THEN 1 ELSE 0
+    END AS is_fu
+) f
+
+OUTER APPLY (
     SELECT TOP (1)
-        r.rate
-    FROM LIQUIDITY.liq.DepositContract_Rate r
-    WHERE r.con_id = t.con_id
-      AND CASE
-              WHEN t.dt_open = t.dt_rep
-                  THEN DATEADD(day, 1, t.dt_rep)
-              ELSE t.dt_rep
-          END BETWEEN r.dt_from AND r.dt_to
-    ORDER BY
-        r.dt_from DESC,
-        r.dt_to DESC,
-        r.rate DESC
-) r
-WHERE t.dt_rep BETWEEN DATEADD(day,-2,@Anchor) AND DATEADD(day,2,@Anchor)
-  AND t.section_name = N'Накопительный счёт'
-  AND t.block_name   = N'Привлечение ФЛ'
-  AND t.od_flag      = 1
-  AND t.cur          = '810'
-  AND t.prod_id      = 654;
-CREATE CLUSTERED INDEX IX_bal_src ON #bal_src(con_id, dt_rep);
-IF OBJECT_ID('tempdb..#bal_prom') IS NOT NULL DROP TABLE #bal_prom;
-;WITH rate_calc AS
-(
-    SELECT
-        *,
-        CASE
-            WHEN rate_balance IS NULL THEN rate_liq
-            WHEN rate_liq IS NULL THEN rate_balance
-            WHEN rate_balance >= rate_liq THEN rate_balance
-            ELSE rate_liq
-        END AS rate_use
-    FROM #bal_src
-    WHERE dt_rep = @Anchor
-)
-SELECT
-  con_id, cli_id, out_rub,
-  rate_anchor = CAST(rate_use AS decimal(9,4)),
-  dt_open,
-  TSEGMENTNAME
-INTO #bal_prom
-FROM rate_calc
-WHERE out_rub IS NOT NULL
-  AND dt_open BETWEEN @OpenFrom AND @OpenTo;
-CREATE UNIQUE CLUSTERED INDEX IX_bal_prom ON #bal_prom(con_id);
-IF OBJECT_ID('tempdb..#z0') IS NOT NULL DROP TABLE #z0;
-;WITH z_ranked AS (
-    SELECT
-        z.*,
-        ROW_NUMBER() OVER (
-            PARTITION BY z.con_id
-            ORDER BY z.rate_con DESC
-        ) AS rn
-    FROM ALM.ehd.import_ZeroContracts z WITH (NOLOCK)
-    WHERE z.dt_open <= @Anchor
-      AND NOT EXISTS (
-          SELECT 1
-          FROM #bal_prom p
-          WHERE p.con_id = z.con_id
-      )
-)
-SELECT
-    CAST(z.con_id AS bigint) AS con_id,
-    CAST(z.cli_id AS bigint) AS cli_id,
-    CAST(0.00 AS decimal(20,2)) AS out_rub,
-    CAST(
-        COALESCE(
-            z.rate_con,
-            CASE
-                WHEN LTRIM(RTRIM(COALESCE(z.TSEGMENTNAME,N''))) = N'ДЧБО'
-                    THEN @PromoRate_DChbo
-                ELSE @PromoRate_Retail
-            END
-        ) AS decimal(9,4)
-    ) AS rate_anchor,
-    CAST(z.dt_open AS date) AS dt_open,
-    CASE
-        WHEN LTRIM(RTRIM(COALESCE(z.TSEGMENTNAME,N''))) = N''
-            THEN N'Розничный бизнес'
-        ELSE z.TSEGMENTNAME
-    END AS TSEGMENTNAME
-INTO #z0
-FROM z_ranked z
-WHERE z.rn = 1;
-INSERT #bal_prom(con_id,cli_id,out_rub,rate_anchor,dt_open,TSEGMENTNAME)
-SELECT con_id,cli_id,out_rub,rate_anchor,dt_open,TSEGMENTNAME FROM #z0;
+        a.[Нов],
+        a.[НДМ],
+        a.[НДП],
+        a.[Пнс],
+        a.[Мпл],
+        a.[От1],
+        a.[Пк2]
 
-/* Корректировка исходной ставки на якорь, включая нулевые договоры */
-UPDATE #bal_prom
-SET rate_anchor = @ManualRate
-WHERE con_id = @ManualConID
-  AND @Anchor >= dt_open
-  AND @Anchor < EOMONTH(DATEADD(month,1,dt_open));
-/* Σ на Anchor (для контролек) */
-DECLARE @AnchorTotal decimal(20,2) = (SELECT SUM(out_rub) FROM #bal_prom);
+    FROM ALM.ehd.attr_DepoFLConditions a WITH (NOLOCK)
+    WHERE a.con_id = v.con_id
+    ORDER BY a.DT_UPDATE DESC, a.loaddate DESC
+) a
 
-/* ---------- Сохраняем сплит якоря ---------- */
-IF OBJECT_ID('WORK.NS_BalPromoAnchor','U') IS NOT NULL DROP TABLE WORK.NS_BalPromoAnchor;
-SELECT con_id, cli_id, out_rub, TSEGMENTNAME
-INTO WORK.NS_BalPromoAnchor
-FROM #bal_prom;
+OUTER APPLY (
+    SELECT TOP (1)
+        1 AS dict_match
 
-/* ---------- Циклы по договору (для определения окон) ---------- */
-IF OBJECT_ID('tempdb..#cycles') IS NOT NULL DROP TABLE #cycles;
-;WITH seed AS (
-  SELECT b.con_id, b.cli_id, b.TSEGMENTNAME,b.out_rub,
-         CAST(0 AS int) AS cycle_no,
-         b.dt_open AS win_start,
-         EOMONTH(DATEADD(month,1,b.dt_open))                AS base_day,
-         DATEADD(day,-1,EOMONTH(DATEADD(month,1,b.dt_open)))  AS promo_end
-  FROM #bal_prom b
-),
-seq AS (
-  SELECT * FROM seed
-  UNION ALL
-  SELECT s.con_id, s.cli_id, s.TSEGMENTNAME, s.out_rub,
-         s.cycle_no+1,
-         DATEADD(day,1,s.base_day),
-         EOMONTH(DATEADD(month,1,DATEADD(day,1,s.base_day))),
-         DATEADD(day,-1,EOMONTH(DATEADD(month,1,DATEADD(day,1,s.base_day))))
-  FROM seq s
-  WHERE DATEADD(day,1,s.base_day) <= @HorizonTo
-)
-SELECT * INTO #cycles FROM seq OPTION (MAXRECURSION 0);
-CREATE UNIQUE CLUSTERED INDEX IX_cycles ON #cycles(con_id, cycle_no);
+    FROM ALM_TEST.WORK.promo_new_money_rate_dict d
 
-/* ---------- Календарь (дни) ---------- */
-IF OBJECT_ID('tempdb..#cal') IS NOT NULL DROP TABLE #cal;
-CREATE TABLE #cal(d date NOT NULL PRIMARY KEY);
-INSERT #cal VALUES (@Anchor);
-WHILE (SELECT MAX(d) FROM #cal) < @HorizonTo
-BEGIN
-  INSERT #cal SELECT DATEADD(day,1,MAX(d)) FROM #cal;
-END;
+    WHERE v.dt_open BETWEEN d.date_from AND d.date_to
+      AND v.termdays BETWEEN d.term_min AND d.term_max
+      AND v.out_rub BETWEEN d.amount_from AND d.amount_to
+      AND ABS(v.rate_con - d.promo_rate) <= 0.0005
 
-/* ---------- Пул ключевых дат по каждому счёту ---------- */
-IF OBJECT_ID('tempdb..#keys_raw') IS NOT NULL DROP TABLE #keys_raw;
-CREATE TABLE #keys_raw(
-  con_id       bigint      NOT NULL,
-  cli_id       bigint      NOT NULL,
-  TSEGMENTNAME nvarchar(40) NULL,
-  cycle_no     int         NOT NULL,
-  win_start    date        NOT NULL,
-  promo_end    date        NOT NULL,
-  base_day     date        NOT NULL,
-  dt_key       date        NOT NULL,
-  pri          tinyint     NOT NULL  -- 1=EOM, 2=1-е, 3=anchor
-);
--- EOM
-INSERT INTO #keys_raw
-SELECT DISTINCT c.con_id, c.cli_id, c.TSEGMENTNAME, c.cycle_no, c.win_start, c.promo_end, c.base_day,
-       c.base_day AS dt_key, 1 AS pri
-FROM #cycles c
-WHERE c.base_day BETWEEN @Anchor AND @HorizonTo;
--- 1-е внутри окна
-INSERT INTO #keys_raw
-SELECT DISTINCT c.con_id, c.cli_id, c.TSEGMENTNAME, c.cycle_no, c.win_start, c.promo_end, c.base_day,
-       x.d AS dt_key, 2 AS pri
-FROM #cycles c
-JOIN #cal x ON x.d BETWEEN c.win_start AND c.base_day
-WHERE DAY(x.d)=1;
--- 1-е нового окна
-INSERT INTO #keys_raw
-SELECT DISTINCT
-  c.con_id, c.cli_id, c.TSEGMENTNAME,
-  c.cycle_no+1,
-  DATEADD(day,1,c.base_day),
-  DATEADD(day,-1,EOMONTH(DATEADD(month,1,DATEADD(day,1,c.base_day)))),
-  EOMONTH(DATEADD(month,1,DATEADD(day,1,c.base_day))),
-  DATEADD(day,1,c.base_day),
-  2
-FROM #cycles c
-WHERE DATEADD(day,1,c.base_day) BETWEEN @Anchor AND @HorizonTo;
--- Anchor (если внутри окна)
-INSERT INTO #keys_raw
-SELECT DISTINCT c.con_id, c.cli_id, c.TSEGMENTNAME, c.cycle_no, c.win_start, c.promo_end, c.base_day,
-       @Anchor, CASE WHEN @Anchor=c.base_day THEN 1 ELSE 3 END
-FROM #cycles c
-WHERE @Anchor BETWEEN c.win_start AND c.base_day;
-IF OBJECT_ID('tempdb..#keys') IS NOT NULL DROP TABLE #keys;
-;WITH pick AS (
-  SELECT *, rn = ROW_NUMBER() OVER(
-    PARTITION BY con_id, dt_key ORDER BY pri ASC,cycle_no DESC, con_id
+      AND d.conv_type = CASE
+          WHEN ISNULL(v.conv,'AT_THE_END') = 'AT_THE_END'
+              THEN 'AT_THE_END'
+          ELSE 'NOT_AT_THE_END'
+      END
+) d
+
+WHERE v.dt_rep = @ReportDate
+  AND v.dt_open >= @OpenFrom
+  AND v.dt_open < DATEADD(day,1,@OpenTo)
+
+  AND v.section_name = N'Срочные'
+  AND v.block_name = N'Привлечение ФЛ'
+  AND v.ap = N'Пассив'
+  AND v.od_flag = 1
+  AND v.cur = '810'
+  AND v.out_rub > 0
+  AND v.rate_con IS NOT NULL
+  AND ISNULL(v.is_floatrate,0) = 0
+  AND v.termdays BETWEEN 28 AND 1830
+
+  AND ISNULL(v.TSegmentName,N'') <> N'ДЧБО'
+
+  AND ISNULL(v.prod_name_res,N'') NOT IN (
+      N'Классический',
+      N'Привилегия',
+      N'Достояние',
+      N'Достояние без опций',
+      N'Достояние с пополнением и снятием',
+      N'Достояние (перем.ст.) без опций',
+      N'Достояние (перем.ст.) с пополнением и снятием'
   )
-  FROM #keys_raw
-)
-SELECT con_id, cli_id, TSEGMENTNAME, cycle_no, win_start, promo_end, base_day, dt_key
-INTO #keys
-FROM pick
-WHERE rn=1;
-CREATE UNIQUE INDEX IX_keys ON #keys(con_id,dt_key);
 
-/* ---------- Ставка на ключевую дату по счёту ---------- */
-IF OBJECT_ID('tempdb..#rates_key') IS NOT NULL DROP TABLE #rates_key;
-;WITH rk AS (
-  SELECT
-    x.con_id, x.cli_id, x.TSEGMENTNAME, x.cycle_no, x.win_start, x.promo_end, x.base_day, x.dt_key,
-    rate_con =
-    CASE
-      WHEN x.dt_key = x.base_day THEN @BaseRate
+  AND NOT EXISTS (
+      SELECT 1
+      FROM LIQUIDITY.liq.man_FloatContracts fc
+      WHERE fc.con_id = v.con_id
+  )
 
-      /* Первый промоцикл: ручная ставка до дня перехода на базовую */
-      WHEN x.con_id = @ManualConID
-       AND x.cycle_no = 0
-       AND x.dt_key BETWEEN x.win_start AND x.promo_end
-        THEN @ManualRate
-      WHEN DAY(x.dt_key) = 1 THEN
-           CASE
-             WHEN @UseFixedPromoFromNextMonth=1
-              AND x.dt_key>=@FixedPromoStart AND x.dt_key<@FixedPromoEnd
-               THEN CASE x.TSEGMENTNAME WHEN N'ДЧБО' THEN @PromoRate_DChbo ELSE @PromoRate_Retail END
-             WHEN @UseHardPromoSpread=1 AND x.dt_key>=@HardSpreadStart
-               THEN CASE WHEN x.cycle_no=0 THEN bp.rate_anchor
-                         ELSE CASE x.TSEGMENTNAME
-                                WHEN N'ДЧБО' THEN @HardSpread_DChbo  + k.KEY_RATE
-                                ELSE               @HardSpread_Retail+k.KEY_RATE
-                              END END
-             ELSE CASE WHEN x.cycle_no=0 THEN bp.rate_anchor
-                       ELSE CASE x.TSEGMENTNAME
-                              WHEN N'ДЧБО' THEN @Spread_DChbo  + k.KEY_RATE
-                              ELSE               @Spread_Retail+ k.KEY_RATE
-                            END END
-           END
-      ELSE
-           CASE
-             WHEN @UseFixedPromoFromNextMonth=1
-              AND x.dt_key>=@FixedPromoStart AND x.dt_key<@FixedPromoEnd
-               THEN CASE x.TSEGMENTNAME WHEN N'ДЧБО' THEN @PromoRate_DChbo ELSE @PromoRate_Retail END
-             WHEN @UseHardPromoSpread=1 AND x.dt_key>=@HardSpreadStart
-               THEN CASE WHEN x.cycle_no=0 THEN bp.rate_anchor
-                         ELSE CASE x.TSEGMENTNAME
-                                WHEN N'ДЧБО' THEN @HardSpread_DChbo  + k.KEY_RATE
-                                ELSE               @HardSpread_Retail+k.KEY_RATE
-                              END END
-             ELSE CASE WHEN x.cycle_no=0 THEN bp.rate_anchor
-                       ELSE CASE x.TSEGMENTNAME
-                              WHEN N'ДЧБО' THEN @Spread_DChbo  + k.KEY_RATE
-                              ELSE               @Spread_Retail+k.KEY_RATE
-                            END END
-           END
-    END
-  FROM #keys x
-  LEFT JOIN #key k       ON k.DT_REP = x.dt_key
-  JOIN      #bal_prom bp ON bp.con_id = x.con_id
+OPTION (MAXDOP 1, RECOMPILE);
+
+CREATE CLUSTERED INDEX IX_nov_base
+ON #nov_base (cli_id, con_id);
+
+
+/* РЕЗУЛЬТАТ 1. Формальные надбавки */
+
+;WITH src AS (
+    SELECT *,
+        CASE
+            WHEN is_nov = 1 THEN N'01. НОВ'
+            WHEN is_nd = 1 THEN N'02. НДМ / НДП'
+            ELSE N'03. Остальные вклады'
+        END AS category
+    FROM #nov_base
 )
+
 SELECT
-  con_id, cli_id, TSEGMENTNAME, cycle_no, win_start, promo_end, base_day,
-dt_key, CAST(rate_con AS decimal(9,4)) AS rate_con
-INTO #rates_key
-FROM rk;
-CREATE UNIQUE INDEX IX_rk ON #rates_key(con_id,dt_key);
+    ISNULL(category,N'Итого') AS category,
 
-/* ---------- Интервалы ставок (dt_from; dt_to) ---------- */
-IF OBJECT_ID('WORK.NS_RateIntervals','U') IS NOT NULL DROP TABLE WORK.NS_RateIntervals;
-;WITH ordered AS (
-  SELECT con_id, cli_id, TSEGMENTNAME,
-         dt_from = dt_key, rate_con,
-         dt_to_next = LEAD(dt_key) OVER (PARTITION BY con_id ORDER BY dt_key)
-  FROM #rates_key
-),
-bounds AS (
-  SELECT con_id, cli_id, TSEGMENTNAME, rate_con,
-         dt_from,
-         dt_to = DATEADD(day,-1, ISNULL(dt_to_next, DATEADD(day,1,@HorizonTo)))
-  FROM ordered
+    CAST(SUM(out_rub)/1e9 AS decimal(18,4))
+        AS volume_bln,
+
+    COUNT(DISTINCT con_id) AS contracts_count,
+    COUNT(DISTINCT cli_id) AS clients_count,
+
+    SUM(out_rub * rate_con)
+        / NULLIF(SUM(out_rub),0) AS avg_rate
+
+FROM src
+
+GROUP BY GROUPING SETS (
+    (category),
+    ()
 )
-SELECT con_id, cli_id, TSEGMENTNAME, dt_from, dt_to, rate_con
-INTO WORK.NS_RateIntervals
-FROM bounds
-WHERE dt_from <= @HorizonTo AND dt_to >= @Anchor;
-CREATE UNIQUE CLUSTERED INDEX IX_NS_RI ON WORK.NS_RateIntervals(con_id, dt_from);
-CREATE INDEX IX_NS_RI_cli ON WORK.NS_RateIntervals(cli_id, dt_from);
-/* ===============================================================
-   ЧАСТЬ 1 КОНЧАЕТСЯ
-  =============================================================== */
+
+ORDER BY GROUPING(category), category;
+
+
+/* 2. История клиентов ФУ и предложения 15% */
+
+SELECT
+    h.cli_id,
+    h.con_id,
+    MIN(CAST(h.dt_open AS date)) AS dt_open
+
+INTO #nov_history
+
+FROM LIQUIDITY.liq.DepositContract_all h WITH (NOLOCK)
+
+INNER JOIN (
+    SELECT DISTINCT cli_id
+    FROM #nov_base
+
+    WHERE cli_id IS NOT NULL
+      AND (
+          is_fu = 1
+          OR (
+              special_2m = 1
+              AND is_mp = 0
+              AND is_advance = 0
+              AND ISNULL(prod_name_res,N'')
+                  <> N'Активный процент'
+          )
+      )
+) c ON c.cli_id = h.cli_id
+
+WHERE h.dt_open IS NOT NULL
+  AND h.dt_open < DATEADD(day,1,@OpenTo)
+  AND h.con_id IS NOT NULL
+  AND h.cli_short_name = N'ФЛ'
+  AND h.cur = 'RUR'
+
+  AND ISNULL(h.prod_name,N'') NOT IN (
+      N'Агентские эскроу ФЛ по ставке КС+спред',
+      N'Спец. банк.счёт',
+      N'Залоговый',
+      N'Агентские эскроу ФЛ по ставке КС/2',
+      N'Эскроу',
+      N'Депозит ФЛ (суррогатный договор для счета Новой Афины)'
+  )
+
+GROUP BY h.cli_id, h.con_id
+
+OPTION (MAXDOP 1, RECOMPILE);
+
+CREATE CLUSTERED INDEX IX_nov_history
+ON #nov_history (cli_id, con_id);
+
+SELECT DISTINCT cli_id
+INTO #nov_prior
+FROM #nov_history
+WHERE dt_open < @OpenFrom;
+
+CREATE UNIQUE CLUSTERED INDEX IX_nov_prior
+ON #nov_prior (cli_id);
+
+
+/* 3. Расчет новых денег по предложению 15% */
+
+;WITH special AS (
+
+    SELECT DISTINCT
+        b.con_id,
+        b.cli_id,
+        b.dt_open
+
+    FROM #nov_base b
+
+    INNER JOIN #nov_prior p
+        ON p.cli_id = b.cli_id
+
+    WHERE b.special_2m = 1
+      AND b.is_mp = 0
+      AND b.is_advance = 0
+      AND ISNULL(b.prod_name_res,N'')
+          <> N'Активный процент'
+
+),
+
+special_open AS (
+
+    SELECT
+        s.*,
+        ISNULL(a.open_amount,0) AS open_amount
+
+    FROM special s
+
+    OUTER APPLY (
+        SELECT SUM(CAST(b.out_rub AS decimal(28,6)))
+            AS open_amount
+
+        FROM LIQUIDITY.liq.DepositContract_Saldo b
+            WITH (NOLOCK)
+
+        WHERE b.con_id = s.con_id
+          AND b.dt_from < DATEADD(day,1,s.dt_open)
+          AND (b.dt_to IS NULL OR b.dt_to >= s.dt_open)
+    ) a
+
+),
+
+special_days AS (
+
+    SELECT
+        cli_id,
+        dt_open,
+        SUM(open_amount) AS total_open_amount
+
+    FROM special_open
+    GROUP BY cli_id, dt_open
+
+),
+
+windows AS (
+
+    SELECT
+        cli_id,
+        MAX(dt_open) AS max_open
+
+    FROM special_days
+    GROUP BY cli_id
+
+),
+
+saldo_clipped AS (
+
+    SELECT
+        w.cli_id,
+        w.max_open,
+        CAST(s.out_rub AS decimal(28,6)) AS out_rub,
+        b.effective_from,
+        b.effective_to
+
+    FROM windows w
+
+    INNER JOIN #nov_history h
+        ON h.cli_id = w.cli_id
+       AND h.dt_open <= w.max_open
+
+    INNER JOIN LIQUIDITY.liq.DepositContract_Saldo s
+        WITH (NOLOCK)
+
+        ON s.con_id = h.con_id
+       AND s.dt_from < DATEADD(day,1,w.max_open)
+       AND (s.dt_to IS NULL OR s.dt_to >= @PrevFrom)
+
+    CROSS APPLY (
+        SELECT
+            (
+                SELECT MAX(dt)
+                FROM (VALUES
+                    (CAST(s.dt_from AS date)),
+                    (h.dt_open),
+                    (@PrevFrom)
+                ) v(dt)
+            ) AS effective_from,
+
+            (
+                SELECT MIN(dt)
+                FROM (VALUES
+                    (ISNULL(CAST(s.dt_to AS date),w.max_open)),
+                    (w.max_open)
+                ) v(dt)
+            ) AS effective_to
+    ) b
+
+    WHERE s.out_rub IS NOT NULL
+      AND b.effective_from <= b.effective_to
+
+),
+
+events AS (
+
+    SELECT
+        cli_id,
+        effective_from AS event_date,
+        out_rub AS delta
+    FROM saldo_clipped
+
+    UNION ALL
+
+    SELECT
+        cli_id,
+        DATEADD(day,1,effective_to),
+        -out_rub
+    FROM saldo_clipped
+    WHERE effective_to < max_open
+
+    UNION ALL
+
+    SELECT cli_id,@PrevFrom,0
+    FROM windows
+
+    UNION ALL
+
+    SELECT cli_id,@OpenFrom,0
+    FROM windows
+
+    UNION ALL
+
+    SELECT cli_id,dt_open,0
+    FROM special_days
+
+),
+
+event_agg AS (
+
+    SELECT
+        cli_id,
+        event_date,
+        SUM(delta) AS delta
+
+    FROM events
+    GROUP BY cli_id,event_date
+
+),
+
+timeline AS (
+
+    SELECT *,
+        SUM(delta) OVER (
+            PARTITION BY cli_id
+            ORDER BY event_date
+            ROWS UNBOUNDED PRECEDING
+        ) AS balance
+
+    FROM event_agg
+
+),
+
+peaks AS (
+
+    SELECT *,
+
+        MAX(CASE WHEN event_date < @OpenFrom
+                 THEN balance END)
+        OVER (PARTITION BY cli_id)
+            AS prev_month_peak,
+
+        MAX(CASE WHEN event_date >= @OpenFrom
+                 THEN balance END)
+        OVER (
+            PARTITION BY cli_id
+            ORDER BY event_date
+            ROWS BETWEEN UNBOUNDED PRECEDING
+                     AND 1 PRECEDING
+        ) AS current_month_peak_before
+
+    FROM timeline
+
+),
+
+day_budget AS (
+
+    SELECT
+        d.cli_id,
+        d.dt_open,
+        d.total_open_amount,
+
+        CASE
+            WHEN d.total_open_amount <= 0 THEN 0
+
+            WHEN ISNULL(p.balance,0) <= m.comparison_peak
+                THEN 0
+
+            WHEN ISNULL(p.balance,0) - m.comparison_peak
+                 >= d.total_open_amount
+                THEN d.total_open_amount
+
+            ELSE ISNULL(p.balance,0) - m.comparison_peak
+
+        END AS new_money_budget
+
+    FROM special_days d
+
+    LEFT JOIN peaks p
+        ON p.cli_id = d.cli_id
+       AND p.event_date = d.dt_open
+
+    CROSS APPLY (
+        SELECT MAX(v.balance) AS comparison_peak
+        FROM (VALUES
+            (ISNULL(p.prev_month_peak,0)),
+            (ISNULL(p.current_month_peak_before,0))
+        ) v(balance)
+    ) m
+
+),
+
+allocation AS (
+
+    SELECT
+        s.con_id,
+
+        CASE
+            WHEN s.open_amount <= 0
+              OR d.total_open_amount <= 0 THEN 0
+
+            WHEN d.new_money_budget
+                 >= d.total_open_amount - 0.01 THEN 2
+
+            WHEN d.new_money_budget > 0 THEN 1
+
+            ELSE 0
+        END AS new_money_status,
+
+        CAST(
+            CASE WHEN d.total_open_amount > 0
+                THEN d.new_money_budget
+                     / NULLIF(d.total_open_amount,0)
+                ELSE 0
+            END
+        AS decimal(18,12)) AS new_money_share
+
+    FROM special_open s
+
+    INNER JOIN day_budget d
+        ON d.cli_id = s.cli_id
+       AND d.dt_open = s.dt_open
+
+)
+
+
+/* 4. Итоговая классификация */
+
+SELECT
+    b.*,
+
+    ISNULL(a.new_money_share,0) AS new_money_share,
+
+    CASE
+
+        WHEN b.is_advance = 1
+            THEN N'05. Остальные вклады'
+
+        WHEN b.is_fu = 1
+         AND b.cli_id IS NOT NULL
+         AND p.cli_id IS NULL
+            THEN N'04. ФУ - новые клиенты'
+
+        WHEN b.is_mp = 1
+          OR b.prod_name_res = N'Активный процент'
+            THEN N'05. Остальные вклады'
+
+        WHEN b.special_2m = 1
+         AND b.cli_id IS NOT NULL
+         AND p.cli_id IS NULL
+            THEN N'01. Новые клиенты'
+
+        WHEN b.special_2m = 1
+         AND a.new_money_status = 2
+            THEN N'02. Новые деньги'
+
+        WHEN b.special_2m = 1
+         AND a.new_money_status = 1
+            THEN N'03. Частично новые деньги'
+
+        WHEN b.special_2m = 1
+            THEN N'05. Остальные вклады'
+
+        WHEN b.is_retention = 1
+            THEN N'05. Остальные вклады'
+
+        WHEN b.is_nov = 1
+         AND b.dict_match = 1
+         AND b.is_pns_mpl = 0
+            THEN N'01. Новые клиенты'
+
+        WHEN b.is_nd = 1
+         AND b.dict_match = 1
+         AND b.is_pns_mpl = 0
+            THEN N'02. Новые деньги'
+
+        ELSE N'05. Остальные вклады'
+
+    END AS category
+
+INTO #nov_result
+
+FROM #nov_base b
+
+LEFT JOIN #nov_prior p
+    ON p.cli_id = b.cli_id
+
+LEFT JOIN allocation a
+    ON a.con_id = b.con_id
+
+OPTION (MAXDOP 1, RECOMPILE);
+
+
+/* РЕЗУЛЬТАТ 2. Аналитическая классификация */
+
+SELECT
+    ISNULL(category,N'Итого') AS category,
+
+    CAST(SUM(out_rub)/1e9 AS decimal(18,4))
+        AS volume_bln,
+
+    CAST(SUM(
+        CASE
+            WHEN category = N'02. Новые деньги'
+                THEN out_rub
+
+            WHEN category = N'03. Частично новые деньги'
+                THEN out_rub * new_money_share
+        END
+    )/1e9 AS decimal(18,4)) AS new_money_bln,
+
+    CAST(SUM(
+        CASE
+            WHEN category = N'03. Частично новые деньги'
+                THEN out_rub * (1 - new_money_share)
+        END
+    )/1e9 AS decimal(18,4)) AS old_money_in_partial_bln,
+
+    COUNT(DISTINCT con_id) AS contracts_count,
+    COUNT(DISTINCT cli_id) AS clients_count,
+
+    SUM(out_rub * rate_con)
+        / NULLIF(SUM(out_rub),0) AS avg_rate
+
+FROM #nov_result
+
+GROUP BY GROUPING SETS (
+    (category),
+    ()
+)
+
+ORDER BY GROUPING(category), category;
