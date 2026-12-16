@@ -1,307 +1,303 @@
-USE [ALM]
+USE [ALM_TEST]
 GO
 
-ALTER TABLE [info].[man_liquidity_rates]
-ADD [IS_FLOATRATE] [int] NOT NULL
-    CONSTRAINT [DF_man_liquidity_rates_IS_FLOATRATE]
-    DEFAULT (0) WITH VALUES;
-
-ALTER TABLE [info].[man_liquidity_rates]
-DROP CONSTRAINT [DF_man_liquidity_rates_IS_FLOATRATE];
-GO
-
-
--------------
-USE [ALM]
-GO
-
-/****** Object:  StoredProcedure [ALM].[prc_Replication_LiquidityRatesMan]    Script Date: 14.12.2026 18:09:24 ******/
 SET ANSI_NULLS ON
 GO
-
 SET QUOTED_IDENTIFIER ON
 GO
 
-ALTER procedure [ALM].[prc_Replication_LiquidityRatesMan]
-
-as
-
+ALTER PROCEDURE [mail].[usp_fill_balance_metrics_savings]
+      @DateTo date = NULL
+    , @DaysBack int = 21
+AS
 BEGIN
-       /*
-       <descr>
-             Процедура репликации справочника значений платы за ликвидность (ПДР) в контексте трансферта с ALM_TEST
-       </descr>
-       */
-       -- ======================================================================================
-       -- ДЛЯ ОБРАБОТКИ ОШИБОК
-       -- ======================================================================================
-       declare
-             @StartTime datetime2 = sysdatetime(),                 -- Начало выполнения
-             @EndTime datetime2,                                   -- Конец выполнения
-             @ExecutionDurationMs int,                             -- Продолжительность выполнения в мс
-             @EventType tinyint = 1,                               -- Предположительно процедура завершится успешно (тип 1="Успех")
-             @ErrorMessage nvarchar(max),                          -- Сообщение об ошибке
-             @ErrorNumber int,                                     -- Номер ошибки
-             @ErrorSeverity tinyint,                               -- Степень тяжести ошибки
-             @ErrorState smallint,                                 -- Состояние ошибки
-             @HostName nvarchar(128),                              -- Имя сервера
-             @UserName nvarchar(128),                              -- Имя текущего пользователя
-             @SessionId smallint,                                  -- ID текущей сессии
-             @DatabaseName sysname,                                -- Текущая база данных
-             @ApplicationName nvarchar(128),                       -- Название приложения
-             @SourceCode nvarchar(max),                            -- полный текст процедуры
-             @ErrorLine nvarchar(max),                             -- строка с ошибкой
-             @ErrorLineNumber int;                                 -- номер строки, где произошла ошибка
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
 
-       begin try
-       -- ======================================================================================
-       -- ОСНОВНОЙ КОД ПРОЦЕДУРЫ
-       -- ======================================================================================
+    /* Ручная корректировка ставки */
 
-             MERGE INTO ALM.info.man_liquidity_rates AS target
-             USING (
-                    SELECT
-                           dt_from,
-                           dt_to,
-                           Term,
-                           Cur,
-                           IS_PDR,
-                           IS_FINANCE_LCR,
-                           IS_FLOATRATE,
-                           [Value],
-                           Load_dt,
-                           user AS ReplicationUser,
-                           GETDATE() AS ReplicationDate
-                    FROM ALM_TEST.alm_history.liquidity_rates_v2
-             ) AS source
-             ON (
-                    -- По каким полям сравнивать записи
-                    target.dt_from = source.dt_from AND
-                    target.Term = source.Term AND
-                    target.Cur = source.Cur AND
-                    target.IS_PDR = source.IS_PDR AND
-                    target.IS_FINANCE_LCR = source.IS_FINANCE_LCR AND
-                    target.IS_FLOATRATE = source.IS_FLOATRATE
-             )
-             WHEN MATCHED AND (
-                    target.dt_to <> source.dt_to OR
-                    target.[Value] <> source.[Value] OR
-                    target.Load_dt <> source.Load_dt
-             ) THEN
-                    UPDATE SET
-                           target.dt_to = source.dt_to,
-                           target.[Value] = source.[Value],
-                           target.Load_dt = source.Load_dt,
-                           target.ReplicationUser = source.ReplicationUser,
-                           target.ReplicationDate = source.ReplicationDate
-             WHEN NOT MATCHED BY TARGET THEN
-                    INSERT (dt_from, dt_to, Term, Cur, IS_PDR,IS_FINANCE_LCR, IS_FLOATRATE, [Value], Load_dt, ReplicationUser, ReplicationDate)
-                    VALUES (source.dt_from, source.dt_to, source.Term,source.Cur, source.IS_PDR, source.IS_FINANCE_LCR, source.IS_FLOATRATE, source.[Value],source.Load_dt, source.ReplicationUser, source.ReplicationDate)
-             WHEN NOT MATCHED BY SOURCE THEN
-                    DELETE;
+    DECLARE @ManualConID bigint = 32087877;
+    DECLARE @ManualRate decimal(9,4) = 0.1450;
 
-             ---- ========================================================
+    /* Диапазон дат */
 
-             -- ПРОЦЕДУРА ЗАВЕРШИЛАСЬ УСПЕШНО
-             set @EventType = 1                -- 1 означает "Успех"
-             set @ErrorMessage = '';           -- Очистим сообщение об ошибке
+    IF @DateTo IS NULL
+        SET @DateTo = DATEADD(day,-2,CAST(GETDATE() AS date));
 
-       end try
+    DECLARE @DateFrom     date = DATEADD(day,-@DaysBack+1,@DateTo);
+    DECLARE @DateFromWide date = DATEADD(day,-2,@DateFrom);
+    DECLARE @DateToWide   date = DATEADD(day,2,@DateTo);
 
-       -- ==================================================================================
-       -- ПРОИЗОШЛА ОШИБКА
-       -- ==================================================================================
-       begin catch
-             set @EventType = 0;               -- 0 означает "Ошибка"
-             set @ErrorNumber = error_number();
-             set @ErrorSeverity = error_severity();
-             set @ErrorState = error_state();
-             set @ErrorMessage = error_message();
-             set @ErrorLineNumber = error_line(); -- запоминаем номер строкиошибки
+    DROP TABLE IF EXISTS #bal;
 
-             -- получаем весь текст процедуры
-             set @SourceCode = OBJECT_DEFINITION(@@PROCID);
+    /* 1. Баланс и признаки счетов */
 
-             -- извлекаем конкретную строку с ошибкой
-             if @ErrorLineNumber > 0
-             begin
-                    set @ErrorLine = substring(
-                           @SourceCode,
-                           charindex(char(10), @SourceCode, 0) *(@ErrorLineNumber - 1) + 1,
-                           case
-                                  when charindex(char(10), @SourceCode,charindex(char(10), @SourceCode, 0) * (@ErrorLineNumber)) > 0
-                                        then charindex(char(10), @SourceCode,charindex(char(10), @SourceCode, 0) * (@ErrorLineNumber))
-                                  else len(@SourceCode)
-                           end
-                    );
-             end
+    ;WITH src AS (
+        SELECT
+            t.dt_rep,
+            t.dt_open,
+            t.con_id,
+            CAST(t.out_rub AS decimal(20,2)) AS out_rub,
+            CAST(t.rate_con AS decimal(9,4)) AS rate_balance,
+            t.rate_con_src,
 
-       end catch
+            CASE
+                WHEN LOWER(t.PROD_NAME_res) LIKE N'%ультра%'
+                  OR t.rate_con_src = N'счет ультра,вручную'
+                THEN 1 ELSE 0
+            END AS is_ultra,
 
-       -- ==================================================================================
-       -- ВЫЧИСЛИМ ОКОНЧАНИЕ И ДЛИТЕЛЬНОСТЬ ПРОЦЕДУРЫ ВЫПОЛНЕНИЯ
-       -- ==================================================================================
+            CASE
+                WHEN t.dt_open >= DATEADD(
+                    day,1,
+                    EOMONTH(
+                        t.dt_rep,
+                        CASE
+                            WHEN CAST(t.dt_rep AS date) = EOMONTH(t.dt_rep)
+                            THEN -1
+                            ELSE -2
+                        END
+                    )
+                )
+                AND t.dt_open < DATEADD(day,1,t.dt_rep)
+                THEN 1 ELSE 0
+            END AS is_recent,
 
-       -- Вычислим окончание и длительность выполнения
-       set @EndTime = sysdatetime();
-       set @ExecutionDurationMs = datediff(millisecond, @StartTime,@EndTime);
+            CASE
+                WHEN t.dt_open = t.dt_rep
+                THEN DATEADD(day,1,t.dt_rep)
+                ELSE t.dt_rep
+            END AS eff_dt
 
-       -- Собираем дополнительную информацию
-       set @HostName = host_name();
-       set @UserName = suser_name();
-       set @SessionId = @@spid;
-       set @DatabaseName = db_name();
-       set @ApplicationName = app_name();
+        FROM ALM.ALM.vw_balance_rest_all t
 
-       -- Логируем результаты
-       insert into [LIQUIDITY].[dbo].[ExecutionLog] (
-             EventType, ExecutionDate, ObjectSchema, ObjectName, HostName,UserName, SessionId, DatabaseName, ApplicationName,
-             ErrorNumber, ErrorSeverity, ErrorState, ErrorMessage,ErrorSourceCode, ErrorLineNumber, DurationMS
-       )
-       values (
-             @EventType, @StartTime, schema_name(schema_id('alm')),object_name(@@procid), @HostName, @UserName, @SessionId,@DatabaseName, @ApplicationName,
-             @ErrorNumber, @ErrorSeverity, @ErrorState, @ErrorMessage,@ErrorLine, @ErrorLineNumber, @ExecutionDurationMs
-       );
+        WHERE t.dt_rep BETWEEN @DateFromWide AND @DateToWide
+          AND t.section_name = N'Накопительный счёт'
+          AND t.block_name = N'Привлечение ФЛ'
+          AND t.od_flag = 1
+          AND t.cur = '810'
+          AND t.out_rub IS NOT NULL
+    )
+
+    SELECT
+        s.dt_rep,
+        s.dt_open,
+        s.con_id,
+        s.out_rub,
+        s.rate_balance,
+        s.rate_con_src,
+        s.is_ultra,
+        s.is_recent,
+        dcr.rate AS rate_liq
+
+    INTO #bal
+
+    FROM src s
+
+    OUTER APPLY (
+        SELECT TOP (1)
+            r.rate
+        FROM LIQUIDITY.liq.DepositContract_Rate r
+        WHERE r.con_id = s.con_id
+          AND s.eff_dt BETWEEN r.dt_from AND r.dt_to
+        ORDER BY
+            r.dt_from DESC,
+            r.dt_to DESC
+    ) dcr;
+
+    CREATE CLUSTERED INDEX IX_bal
+        ON #bal (con_id, dt_rep);
+
+
+    /* 2. Определение ставки */
+
+    ;WITH bal_pos AS (
+        SELECT
+            *,
+            MIN(
+                CASE
+                    WHEN rate_balance > 0
+                     AND rate_con_src = N'счет ультра,вручную'
+                    THEN rate_balance
+                END
+            ) OVER (
+                PARTITION BY con_id
+                ORDER BY dt_rep
+                ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING
+            ) AS rate_pos
+
+        FROM #bal
+        WHERE dt_rep BETWEEN @DateFrom AND @DateTo
+    ),
+
+    rate_calc AS (
+        SELECT
+            *,
+            CAST(
+                CASE
+
+                    /* Приоритет 1: ручная ставка */
+
+                    WHEN con_id = @ManualConID
+                        THEN @ManualRate
+
+                    /* Новая логика для обычных НС */
+
+                    WHEN is_ultra = 0 AND is_recent = 1 THEN
+                        CASE
+                            WHEN rate_liq IS NULL
+                                THEN rate_balance
+                            WHEN rate_balance IS NULL
+                                THEN rate_liq
+                            WHEN rate_balance >= rate_liq
+                                THEN rate_balance
+                            ELSE rate_liq
+                        END
+
+                    /* Первоначальная логика */
+
+                    WHEN rate_liq IS NULL THEN
+                        CASE
+                            WHEN rate_balance < 0
+                                THEN COALESCE(rate_pos,rate_balance)
+                            ELSE rate_balance
+                        END
+
+                    WHEN rate_liq < 0
+                     AND rate_balance > 0
+                        THEN rate_balance
+
+                    WHEN rate_liq < 0
+                     AND rate_balance < 0
+                        THEN COALESCE(rate_pos,rate_balance)
+
+                    WHEN rate_liq >= 0
+                     AND rate_balance >= 0
+                        THEN rate_liq
+
+                    WHEN rate_liq > 0
+                     AND rate_balance < 0
+                        THEN rate_liq
+
+                    ELSE rate_liq
+
+                END
+            AS decimal(9,4)) AS rate_use
+
+        FROM bal_pos
+    ),
+
+    /* 3. Портфель */
+
+    aggr_all AS (
+        SELECT
+            dt_rep,
+            SUM(out_rub) AS out_rub_total,
+            NULL AS term_day,
+            SUM(rate_use * out_rub)
+                / NULLIF(SUM(out_rub),0) AS rate_con
+        FROM rate_calc
+        GROUP BY dt_rep
+    ),
+
+    /* 4. Новые счета */
+
+    aggr_new AS (
+        SELECT
+            dt_rep,
+            SUM(out_rub) AS out_rub_total,
+            NULL AS term_day,
+            SUM(rate_use * out_rub)
+                / NULLIF(SUM(out_rub),0) AS rate_con
+        FROM rate_calc
+        WHERE dt_open = dt_rep
+        GROUP BY dt_rep
+    ),
+
+    /* 5. Каркас дат */
+
+    cal AS (
+        SELECT TOP (DATEDIFF(day,@DateFrom,@DateTo)+1)
+            DATEADD(
+                day,
+                ROW_NUMBER() OVER (ORDER BY (SELECT 0))-1,
+                @DateFrom
+            ) AS dt_rep
+        FROM master..spt_values
+    ),
+
+    scopes AS (
+        SELECT N'портфель' AS data_scope
+        UNION ALL
+        SELECT N'новые'
+    ),
+
+    frame AS (
+        SELECT
+            c.dt_rep,
+            s.data_scope
+        FROM cal c
+        CROSS JOIN scopes s
+    ),
+
+    src_merge AS (
+        SELECT
+            f.dt_rep,
+            f.data_scope,
+
+            CASE
+                WHEN f.data_scope = N'портфель'
+                    THEN a.out_rub_total
+                ELSE n.out_rub_total
+            END AS out_rub_total,
+
+            NULL AS term_day,
+
+            CASE
+                WHEN f.data_scope = N'портфель'
+                    THEN a.rate_con
+                ELSE n.rate_con
+            END AS rate_con
+
+        FROM frame f
+
+        LEFT JOIN aggr_all a
+            ON a.dt_rep = f.dt_rep
+           AND f.data_scope = N'портфель'
+
+        LEFT JOIN aggr_new n
+            ON n.dt_rep = f.dt_rep
+           AND f.data_scope = N'новые'
+    )
+
+    /* 6. Запись результата */
+
+    MERGE mail.balance_metrics_savings AS tgt
+    USING src_merge AS src
+        ON tgt.dt_rep = src.dt_rep
+       AND tgt.data_scope = src.data_scope
+
+    WHEN MATCHED THEN
+        UPDATE SET
+            tgt.out_rub_total = src.out_rub_total,
+            tgt.rate_con = src.rate_con,
+            tgt.load_dttm = SYSUTCDATETIME()
+
+    WHEN NOT MATCHED BY TARGET THEN
+        INSERT (
+            dt_rep,
+            data_scope,
+            out_rub_total,
+            term_day,
+            rate_con
+        )
+        VALUES (
+            src.dt_rep,
+            src.data_scope,
+            src.out_rub_total,
+            src.term_day,
+            src.rate_con
+        );
 
 END;
 GO
------------
-USE [ALM]
-GO
-
-/****** Object:  View [info].[VW_liquidity_rates_interpolated]    Script Date: 14.12.2026 16:50:58 ******/
-SET ANSI_NULLS ON
-GO
-
-SET QUOTED_IDENTIFIER ON
-GO
-
-
-ALTER VIEW [info].[VW_liquidity_rates_interpolated]
-AS
-WITH base_terms AS (
-    SELECT v.Term
-    FROM (VALUES
-        (1),(7),(14),(31),(61),(91),(122),(151),(181),(274),  --формально должно быть так в трансфертном ценообразовании
-        (365),(731),(1095),(1460),(1825),(2190),(2555),(2920),
-        (3285),(3650),(5475),(7300)
-    ) v(Term)
-),
-src AS (
-    -- дедуп по ключу (если дублей нет — просто не мешает)
-    SELECT
-        dt_from, dt_to, Term, Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE, CAST(Value AS float) AS Value,
-        ROW_NUMBER() OVER (
-            PARTITION BY dt_from, dt_to, Term, Cur, IS_PDR,IS_FINANCE_LCR,IS_FLOATRATE
-            ORDER BY ReplicationDate DESC, Load_dt DESC, id DESC
-        ) AS rn
-    FROM ALM.info.man_liquidity_rates WITH (NOLOCK)
-),
-fact AS (
-    SELECT dt_from, dt_to, Term, Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE, Value
-    FROM src
-    WHERE rn = 1
-),
-breaks AS (
-    -- все границы периодов по каждой (Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE) с учётом ВСЕХ базовых сроков
-    SELECT Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE, dt_from AS bdt
-    FROM fact
-    UNION
-    SELECT Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE, DATEADD(day, 1, dt_to) AS bdt
-    FROM fact
-),
-breaks2 AS (
-    SELECT Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE, bdt,
-           LEAD(bdt) OVER (PARTITION BY Cur, IS_PDR,IS_FINANCE_LCR,IS_FLOATRATE ORDER BY bdt) AS bdt_next
-    FROM (SELECT DISTINCT Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE, bdt FROM breaks) x
-),
-atomic AS (
-    -- атомарные интервалы [dt_from, dt_to], непересекающиеся внутри(Cur, IS_PDR, IS_FINANCE_LCR, IS_FLOATRATE)
-    SELECT
-        Cur,
-        IS_PDR,
-        IS_FINANCE_LCR,
-        IS_FLOATRATE,
-        bdt AS dt_from,
-        DATEADD(day, -1, bdt_next) AS dt_to
-    FROM breaks2
-    WHERE bdt_next IS NOT NULL
-      AND bdt <= DATEADD(day, -1, bdt_next)
-),
-base_grid AS (
-    -- на каждый атомарный интервал и каждый базовый срок берём действующее значение, иначе 0
-    SELECT
-        a.dt_from, a.dt_to, a.Cur, a.IS_PDR, a.IS_FINANCE_LCR, a.IS_FLOATRATE,
-        bt.Term,
-        ISNULL(f.Value, 0.0) AS Value
-    FROM atomic a
-    CROSS JOIN base_terms bt
-    LEFT JOIN fact f
-        ON  f.Cur            = a.Cur
-        AND f.IS_PDR         = a.IS_PDR
-        AND f.IS_FINANCE_LCR = a.IS_FINANCE_LCR
-        AND f.IS_FLOATRATE   = a.IS_FLOATRATE
-        AND f.Term           = bt.Term
-        -- важно: для атомарного интервала достаточно проверять любую дату внутри, берём dt_from
-        AND a.dt_from >= f.dt_from
-        AND a.dt_from <= f.dt_to
-),
-segments AS (
-    -- сегменты между базовыми сроками внутри каждого атомарного интервала
-    SELECT
-        bg.dt_from, bg.dt_to, bg.Cur, bg.IS_PDR, bg.IS_FINANCE_LCR, bg.IS_FLOATRATE,
-        bg.Term, bg.Value,
-        LEAD(bg.Term,  1, 7301)     OVER (PARTITION BY bg.dt_from,bg.dt_to, bg.Cur, bg.IS_PDR, bg.IS_FINANCE_LCR, bg.IS_FLOATRATE ORDER BY bg.Term) AS TermNext,
-        LEAD(bg.Value, 1, bg.Value) OVER (PARTITION BY bg.dt_from,bg.dt_to, bg.Cur, bg.IS_PDR, bg.IS_FINANCE_LCR, bg.IS_FLOATRATE ORDER BY bg.Term) AS ValueNext
-    FROM base_grid bg
-),
-interp_1_7300 AS (
-    -- интерполяция на все сроки 1..7300
-    SELECT
-        s.dt_from,
-        s.dt_to,
-        t.val_ AS Term,
-        s.Cur,
-        s.IS_PDR,
-        s.IS_FINANCE_LCR,
-        CAST(
-            CASE
-                WHEN s.TermNext = s.Term THEN s.Value
-                ELSE s.Value
-                     + ( (t.val_ - s.Term) * 1.0 * (s.ValueNext - s.Value)
-                         / NULLIF(s.TermNext - s.Term, 0) )
-            END
-        AS float) AS Value,
-        s.IS_FLOATRATE
-    FROM segments s
-    INNER JOIN ALM.info.vw_counter t WITH (NOLOCK)
-        ON t.val_ >= s.Term
-       AND t.val_ <  s.TermNext
-       AND t.val_ BETWEEN 1 AND 7300
-),
-zeros_7301_10000 AS (
-    -- сроки >7300 до 10000 = 0, на тех же атомарных интервалах
-    SELECT
-        a.dt_from,
-        a.dt_to,
-        t.val_ AS Term,
-        a.Cur,
-        a.IS_PDR,
-        a.IS_FINANCE_LCR,
-        CAST(0.0 AS float) AS Value,
-        a.IS_FLOATRATE
-    FROM atomic a
-    INNER JOIN ALM.info.vw_counter t WITH (NOLOCK)
-        ON t.val_ BETWEEN 7301 AND 10000
-)
-SELECT * FROM interp_1_7300
-UNION ALL
-SELECT * FROM zeros_7301_10000;
-GO
-
-
---------
-
-SELECT IS_FLOATRATE, COUNT(*) AS RecordsCount
-FROM ALM.info.man_liquidity_rates
-GROUP BY IS_FLOATRATE;
