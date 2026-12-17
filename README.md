@@ -4,7 +4,7 @@ a, theta, sigma = P_HIST
 _, x0 = cirpp_phi(t, *P_HIST)
 
 
-# Точное моделирование положительного процесса CIR
+# Точное моделирование базового CIR
 def simulate_cir(n_sim, seed):
     rng = np.random.default_rng(seed)
 
@@ -22,36 +22,38 @@ def simulate_cir(n_sim, seed):
     return paths
 
 
-# Отдельные сценарии для калибровки
+# 20 000 сценариев для калибровки сдвига
 X_cal = simulate_cir(20000, FORECAST_SEED + 1)
 
 weights = np.full(X_cal.shape[1], 1/X_cal.shape[1])
-g = np.empty(len(t))
+phi_cb = np.empty(len(t))
 
-# Калибровка положительного множителя
 for i in range(len(t)):
 
     target = np.exp(-f_cb[i]*DT)
+    x = X_cal[i]
 
-    def objective(k):
-        return np.sum(
-            weights * np.exp(-k*X_cal[i]*DT)
-        ) - target
+    def objective(phi):
+        r = np.maximum(x + phi, 0)
+        return np.sum(weights * np.exp(-r*DT)) - target
 
-    upper = 1.0
+    # Подбор сдвига с учётом нижней границы
+    phi_cb[i] = brentq(
+        objective,
+        -x.max() - EPS,
+        f_cb[i] - x.min() + EPS
+    )
 
-    while objective(upper) > 0:
-        upper *= 2
+    r = np.maximum(x + phi_cb[i], 0)
 
-    g[i] = brentq(objective, 0, upper)
-
-    weights *= np.exp(-g[i]*X_cal[i]*DT)
+    weights *= np.exp(-r*DT)
     weights /= weights.sum()
 
 
 # Финальные 1000 независимых сценариев
 X_cir = simulate_cir(FORECAST_N_SIM, FORECAST_SEED)
-X_A = X_cir * g[:, None]
+
+X_A = np.maximum(X_cir + phi_cb[:, None], 0)
 
 
 def show_cb_forecast(paths, discount, title, filename):
@@ -72,6 +74,7 @@ def show_cb_forecast(paths, discount, title, filename):
     print(f'Условие Феллера: {2*a*theta > sigma**2}')
     print(f'Коэффициент Феллера: {2*a*theta/sigma**2:.4f}')
     print(f'Минимальная ставка: {ks_paths.min()*100:.2f}%')
+    print(f'Доля нулевых ставок: {(ks_paths == 0).mean():.4%}')
     print(f'Доля отрицательных ставок: {(ks_paths < 0).mean():.4%}')
     print(f'Ошибка zero-кривой: {np.abs(zero_error).mean():.2f} б.п.')
 
@@ -107,7 +110,7 @@ def show_cb_forecast(paths, discount, title, filename):
             'KS_CB': ks_cb,
             'DF_target': discount,
             'DF_MC': df_mc,
-            'scale': g
+            'phi': phi_cb
         }).to_excel(writer, sheet_name='curve', index=False)
 
     return ks_paths
@@ -119,7 +122,6 @@ KS_A = show_cb_forecast(
     'MONTE-CARLO — прогноз ЦБ, вариант А',
     'Monte_Carlo_CB_A.xlsx'
 )
-
 
 
 
