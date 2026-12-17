@@ -1,128 +1,60 @@
 USE ALM_TEST;
 SET NOCOUNT ON;
 
-DECLARE @DateFrom date = '20251231';
+DECLARE @DateFrom date = '20260901';
 DECLARE @DateTo date = '20261130';
-DECLARE @YearStart date = '20260101';
 
-DECLARE @dt date = @DateFrom;
-DECLARE @Msg nvarchar(200);
+DECLARE @LookbackDays int = 90;
+DECLARE @DaysAfterClose int = 3;
+DECLARE @DaysBeforeOpen int = 3;
 
-DROP TABLE IF EXISTS #yr26_bal;
-DROP TABLE IF EXISTS #yr26_raw;
-DROP TABLE IF EXISTS #yr26_bonus;
-DROP TABLE IF EXISTS #yr26_cohort;
+DECLARE @MinShare decimal(9,4) = 0.80;
 
-DECLARE @Dates TABLE (
-    dt_rep date PRIMARY KEY
-);
+DECLARE @HistoryFrom date =
+    DATEADD(day,-@LookbackDays,@DateFrom);
 
-DECLARE @Cohorts TABLE (
-    cohort_code int PRIMARY KEY,
-    client_group nvarchar(100)
-);
+IF OBJECT_ID('tempdb..#yr26_cohort') IS NULL
+    THROW 50001,N'Не найден реестр клиентских когорт',1;
 
-INSERT INTO @Cohorts VALUES
-    (1,N'Новые клиенты 2026'),
-    (2,N'Старые клиенты'),
-    (3,N'История не определена');
-
-DECLARE @Bonuses TABLE (
-    bonus_code int PRIMARY KEY,
-    bonus_name nvarchar(100)
-);
-
-INSERT INTO @Bonuses VALUES
-    (1,N'НОВ'),
-    (2,N'НДМ / НДП'),
-    (3,N'Остальные вклады');
+DROP TABLE IF EXISTS #car_open;
+DROP TABLE IF EXISTS #car_clients;
+DROP TABLE IF EXISTS #car_close;
+DROP TABLE IF EXISTS #car_pay;
+DROP TABLE IF EXISTS #car_result;
 
 
-/* =====================================================
-   1. Временные таблицы
-   ===================================================== */
+/* 1. Вклады старых клиентов с НДМ/НДП */
 
-CREATE TABLE #yr26_bal (
-    dt_rep date NOT NULL,
-    cli_id bigint NULL,
-    product_type tinyint NOT NULL,
-    bonus_code tinyint NOT NULL,
-    first_open date NULL,
-    out_rub decimal(28,2) NOT NULL
-);
-
-CREATE CLUSTERED INDEX IX_yr26_bal
-ON #yr26_bal (dt_rep,cli_id);
-
-CREATE TABLE #yr26_bonus (
-    con_id bigint PRIMARY KEY,
-    bonus_code tinyint NOT NULL
-);
-
-
-/* =====================================================
-   2. Цикл по месяцам
-   ===================================================== */
-
-WHILE @dt <= @DateTo
-BEGIN
-
-    SET @Msg = CONCAT(
-        N'Сбор баланса: ',
-        CONVERT(varchar(10),@dt,120)
-    );
-
-    RAISERROR(N'%s',0,1,@Msg) WITH NOWAIT;
-
-    DROP TABLE IF EXISTS #yr26_raw;
+;WITH base AS (
 
     SELECT
         v.cli_id,
-
-        CASE
-            WHEN v.section_name = N'Срочные'
-                THEN v.con_id
-        END AS con_id,
-
-        CASE
-            WHEN v.section_name = N'Срочные'
-                THEN 1
-            WHEN v.section_name = N'Накопительный счёт'
-                THEN 2
-            WHEN v.section_name = N'До востребования'
-                THEN 3
-        END AS product_type,
-
-        MIN(CAST(v.dt_open AS date)) AS first_open,
-
-        SUM(CAST(v.out_rub AS decimal(28,2)))
-            AS out_rub
-
-    INTO #yr26_raw
+        v.con_id,
+        CAST(v.dt_open AS date) AS dt_open,
+        SUM(v.out_rub) AS out_rub
 
     FROM ALM.ALM.vw_balance_rest_all v WITH (NOLOCK)
 
-    WHERE v.dt_rep = @dt
+    INNER JOIN #yr26_cohort c
+        ON c.cli_id = v.cli_id
+       AND c.cohort_code = 2
+
+    WHERE v.dt_rep IN (
+        '20260930',
+        '20261031',
+        '20261130'
+    )
+
+      AND v.dt_open >= @DateFrom
+      AND v.dt_open < DATEADD(day,1,@DateTo)
+      AND v.dt_rep = EOMONTH(v.dt_open)
+
+      AND v.section_name = N'Срочные'
       AND v.block_name = N'Привлечение ФЛ'
       AND v.od_flag = 1
+      AND v.ap = N'Пассив'
       AND v.cur = '810'
       AND v.out_rub > 0
-
-      AND v.section_name IN (
-          N'Срочные',
-          N'Накопительный счёт',
-          N'До востребования'
-      )
-
-      AND (
-          v.section_name <> N'Срочные'
-          OR v.ap = N'Пассив'
-      )
-
-      AND (
-          v.section_name <> N'Накопительный счёт'
-          OR v.acc_role = N'LIAB'
-      )
 
       AND ISNULL(v.TSegmentName,N'') <> N'ДЧБО'
 
@@ -138,449 +70,393 @@ BEGIN
 
     GROUP BY
         v.cli_id,
-
-        CASE
-            WHEN v.section_name = N'Срочные'
-                THEN v.con_id
-        END,
-
-        CASE
-            WHEN v.section_name = N'Срочные'
-                THEN 1
-            WHEN v.section_name = N'Накопительный счёт'
-                THEN 2
-            WHEN v.section_name = N'До востребования'
-                THEN 3
-        END
-
-    OPTION (MAXDOP 1, RECOMPILE);
-
-
-    IF NOT EXISTS (SELECT 1 FROM #yr26_raw)
-        THROW 50001,N'Отсутствует баланс на отчетную дату',1;
-
-
-    /* Надбавки только по еще не обработанным договорам */
-
-    INSERT INTO #yr26_bonus
-
-    SELECT
-        c.con_id,
-
-        CASE
-            WHEN ISNULL(TRY_CAST(a.[Нов] AS int),0) = 1
-                THEN 1
-
-            WHEN ISNULL(TRY_CAST(a.[НДП] AS int),0) = 1
-              OR ISNULL(TRY_CAST(a.[НДМ] AS int),0) = 1
-                THEN 2
-
-            ELSE 3
-        END
-
-    FROM (
-        SELECT DISTINCT con_id
-        FROM #yr26_raw
-        WHERE product_type = 1
-          AND con_id IS NOT NULL
-    ) c
-
-    OUTER APPLY (
-        SELECT TOP (1)
-            a.[Нов],
-            a.[НДП],
-            a.[НДМ]
-
-        FROM ALM.ehd.attr_DepoFLConditions a
-            WITH (NOLOCK)
-
-        WHERE a.con_id = c.con_id
-
-        ORDER BY
-            a.DT_UPDATE DESC,
-            a.loaddate DESC
-    ) a
-
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM #yr26_bonus b
-        WHERE b.con_id = c.con_id
-    )
-
-    OPTION (MAXDOP 1, RECOMPILE);
-
-
-    /* Сохраняем агрегированный баланс */
-
-    INSERT INTO #yr26_bal
-
-    SELECT
-        @dt,
-        r.cli_id,
-        r.product_type,
-
-        CASE
-            WHEN r.product_type = 1
-                THEN ISNULL(b.bonus_code,3)
-            ELSE 0
-        END,
-
-        MIN(r.first_open),
-        SUM(r.out_rub)
-
-    FROM #yr26_raw r
-
-    LEFT JOIN #yr26_bonus b
-        ON b.con_id = r.con_id
-
-    GROUP BY
-        r.cli_id,
-        r.product_type,
-
-        CASE
-            WHEN r.product_type = 1
-                THEN ISNULL(b.bonus_code,3)
-            ELSE 0
-        END
-
-    OPTION (MAXDOP 1);
-
-    INSERT INTO @Dates VALUES (@dt);
-
-    SET @dt = EOMONTH(@dt,1);
-
-END;
-
-DROP TABLE IF EXISTS #yr26_raw;
-DROP TABLE IF EXISTS #yr26_bonus;
-
-
-/* =====================================================
-   3. Определение клиентских когорт
-   ===================================================== */
-
-RAISERROR(N'Определение клиентских когорт',0,1)
-WITH NOWAIT;
-
-SELECT
-    cli_id,
-
-    MIN(dt_rep) AS first_seen,
-    MIN(first_open) AS first_open_balance,
-
-    CAST(NULL AS date) AS first_open_history,
-
-    CASE
-        WHEN MIN(dt_rep) < @YearStart
-          OR MIN(first_open) < @YearStart
-            THEN 2
-        ELSE 3
-    END AS cohort_code
-
-INTO #yr26_cohort
-
-FROM #yr26_bal
-
-WHERE cli_id IS NOT NULL
-
-GROUP BY cli_id
-
-OPTION (MAXDOP 1);
-
-CREATE UNIQUE CLUSTERED INDEX IX_yr26_cohort
-ON #yr26_cohort (cli_id);
-
-
-/* Проверяем историю только потенциально новых клиентов */
-
-;WITH history AS (
-
-    SELECT
-        h.cli_id,
-        MIN(CAST(h.dt_open AS date)) AS first_open
-
-    FROM LIQUIDITY.liq.DepositContract_all h
-        WITH (NOLOCK)
-
-    INNER JOIN #yr26_cohort c
-        ON c.cli_id = h.cli_id
-       AND c.cohort_code = 3
-
-    WHERE h.dt_open IS NOT NULL
-      AND h.dt_open < DATEADD(day,1,@DateTo)
-      AND h.con_id IS NOT NULL
-      AND h.cli_short_name = N'ФЛ'
-      AND h.cur = 'RUR'
-
-      AND ISNULL(h.prod_name,N'') NOT IN (
-          N'Агентские эскроу ФЛ по ставке КС+спред',
-          N'Спец. банк.счёт',
-          N'Залоговый',
-          N'Агентские эскроу ФЛ по ставке КС/2',
-          N'Эскроу',
-          N'Депозит ФЛ (суррогатный договор для счета Новой Афины)'
-      )
-
-    GROUP BY h.cli_id
+        v.con_id,
+        CAST(v.dt_open AS date)
 
 )
 
-UPDATE c
+SELECT
+    b.cli_id,
+    b.con_id,
+    b.dt_open,
 
-SET
-    c.first_open_history = h.first_open,
+    CASE
+        WHEN TRY_CAST(a.START_DEPOSIT AS decimal(24,2)) > 0
+            THEN TRY_CAST(a.START_DEPOSIT AS decimal(24,2))
+        ELSE b.out_rub
+    END AS open_amount
 
-    c.cohort_code = CASE
+INTO #car_open
 
-        WHEN h.first_open < @YearStart
-            THEN 2
+FROM base b
 
-        WHEN h.first_open >= @YearStart
-         AND h.first_open <= c.first_seen
-            THEN 1
+CROSS APPLY (
+    SELECT TOP (1)
+        a.[Нов],
+        a.[НДМ],
+        a.[НДП],
+        a.START_DEPOSIT
 
-        ELSE 3
+    FROM ALM.ehd.attr_DepoFLConditions a WITH (NOLOCK)
 
-    END
+    WHERE a.con_id = b.con_id
 
-FROM #yr26_cohort c
+    ORDER BY a.DT_UPDATE DESC,a.loaddate DESC
+) a
 
-INNER JOIN history h
-    ON h.cli_id = c.cli_id
+WHERE ISNULL(TRY_CAST(a.[Нов] AS int),0) <> 1
 
-WHERE c.cohort_code = 3
+  AND (
+      ISNULL(TRY_CAST(a.[НДМ] AS int),0) = 1
+      OR ISNULL(TRY_CAST(a.[НДП] AS int),0) = 1
+  )
 
 OPTION (MAXDOP 1, RECOMPILE);
 
 
+SELECT DISTINCT cli_id
+INTO #car_clients
+FROM #car_open;
 
-/* =====================================================
-   SELECT 1. ПОРТФЕЛЬ НОВЫХ И СТАРЫХ КЛИЕНТОВ
-   ===================================================== */
+CREATE UNIQUE CLUSTERED INDEX IX_car_clients
+ON #car_clients(cli_id);
 
-;WITH aggr AS (
 
-    SELECT
-        b.dt_rep,
-        ISNULL(c.cohort_code,3) AS cohort_code,
+/* 2. Закрытые вклады этих клиентов */
 
-        SUM(CASE WHEN b.product_type = 1
-                 THEN b.out_rub ELSE 0 END) AS deposits,
-
-        SUM(CASE WHEN b.product_type = 2
-                 THEN b.out_rub ELSE 0 END) AS ns,
-
-        SUM(CASE WHEN b.product_type = 3
-                 THEN b.out_rub ELSE 0 END) AS dvs,
-
-        SUM(b.out_rub) AS portfolio,
-
-        COUNT(DISTINCT b.cli_id) AS clients_count
-
-    FROM #yr26_bal b
-
-    LEFT JOIN #yr26_cohort c
-        ON c.cli_id = b.cli_id
-
-    GROUP BY
-        b.dt_rep,
-        ISNULL(c.cohort_code,3)
-
-),
-
-base AS (
+;WITH ranked AS (
 
     SELECT
-        d.dt_rep,
-        g.cohort_code,
-        g.client_group,
+        a.cli_id,
+        a.con_id,
+        CAST(a.DT_CLOSE_FACT AS date) AS dt_close,
 
-        ISNULL(a.deposits,0) AS deposits,
-        ISNULL(a.ns,0) AS ns,
-        ISNULL(a.dvs,0) AS dvs,
-        ISNULL(a.portfolio,0) AS portfolio,
-        ISNULL(a.clients_count,0) AS clients_count
+        ROW_NUMBER() OVER (
+            PARTITION BY a.con_id
+            ORDER BY a.DT_UPDATE DESC,a.loaddate DESC
+        ) AS rn
 
-    FROM @Dates d
-    CROSS JOIN @Cohorts g
+    FROM ALM.ehd.attr_DepoFLConditions a WITH (NOLOCK)
 
-    LEFT JOIN aggr a
-        ON a.dt_rep = d.dt_rep
-       AND a.cohort_code = g.cohort_code
+    INNER JOIN #car_clients c
+        ON c.cli_id = a.cli_id
 
-),
-
-calc AS (
-
-    SELECT *,
-
-        portfolio - LAG(portfolio) OVER (
-            PARTITION BY cohort_code
-            ORDER BY dt_rep
-        ) AS delta_month,
-
-        portfolio - FIRST_VALUE(portfolio) OVER (
-            PARTITION BY cohort_code
-            ORDER BY dt_rep
-        ) AS delta_ytd,
-
-        deposits - FIRST_VALUE(deposits) OVER (
-            PARTITION BY cohort_code
-            ORDER BY dt_rep
-        ) AS delta_deposits_ytd,
-
-        ns - FIRST_VALUE(ns) OVER (
-            PARTITION BY cohort_code
-            ORDER BY dt_rep
-        ) AS delta_ns_ytd,
-
-        dvs - FIRST_VALUE(dvs) OVER (
-            PARTITION BY cohort_code
-            ORDER BY dt_rep
-        ) AS delta_dvs_ytd
-
-    FROM base
+    WHERE a.DT_CLOSE_FACT >= @HistoryFrom
+      AND a.DT_CLOSE_FACT < DATEADD(day,1,@DateTo)
 
 )
 
 SELECT
-    dt_rep,
-    client_group,
-    clients_count,
+    r.cli_id,
+    r.con_id,
+    r.dt_close,
+    s.close_amount
 
-    CAST(deposits/1e9 AS decimal(18,4))
-        AS deposits_bln,
+INTO #car_close
 
-    CAST(ns/1e9 AS decimal(18,4))
-        AS ns_bln,
+FROM ranked r
 
-    CAST(dvs/1e9 AS decimal(18,4))
-        AS dvs_bln,
-
-    CAST(portfolio/1e9 AS decimal(18,4))
-        AS portfolio_bln,
-
-    CAST(delta_month/1e9 AS decimal(18,4))
-        AS delta_month_bln,
-
-    CAST(delta_deposits_ytd/1e9 AS decimal(18,4))
-        AS delta_deposits_ytd_bln,
-
-    CAST(delta_ns_ytd/1e9 AS decimal(18,4))
-        AS delta_ns_ytd_bln,
-
-    CAST(delta_dvs_ytd/1e9 AS decimal(18,4))
-        AS delta_dvs_ytd_bln,
-
-    CAST(delta_ytd/1e9 AS decimal(18,4))
-        AS delta_ytd_bln,
-
-    CAST(
-        100.0 * delta_ytd
-        / NULLIF(
-            SUM(delta_ytd) OVER (PARTITION BY dt_rep),
-            0
-        )
-    AS decimal(12,2)) AS share_growth_ytd_pct
-
-FROM calc
-
-ORDER BY dt_rep,cohort_code
-
-OPTION (MAXDOP 1);
-
-
-
-/* =====================================================
-   SELECT 2. ВКЛАДЫ ПО КОГОРТАМ И НАДБАВКАМ
-   ===================================================== */
-
-;WITH aggr AS (
+CROSS APPLY (
 
     SELECT
-        b.dt_rep,
+        SUM(CAST(s.out_rub AS decimal(24,2)))
+            AS close_amount
 
-        ISNULL(c.cohort_code,3) AS cohort_code,
-        b.bonus_code,
+    FROM LIQUIDITY.liq.DepositContract_Saldo s
+        WITH (NOLOCK)
 
-        SUM(b.out_rub) AS portfolio,
-        COUNT(DISTINCT b.cli_id) AS clients_count
+    WHERE s.con_id = r.con_id
 
-    FROM #yr26_bal b
+      AND DATEADD(day,-1,r.dt_close) >= s.dt_from
 
-    LEFT JOIN #yr26_cohort c
-        ON c.cli_id = b.cli_id
+      AND (
+          s.dt_to IS NULL
+          OR DATEADD(day,-1,r.dt_close) <= s.dt_to
+      )
 
-    WHERE b.product_type = 1
+) s
 
-    GROUP BY
-        b.dt_rep,
-        ISNULL(c.cohort_code,3),
-        b.bonus_code
+WHERE r.rn = 1
+  AND s.close_amount > 0
+
+OPTION (MAXDOP 1, RECOMPILE);
+
+CREATE CLUSTERED INDEX IX_car_close
+ON #car_close(cli_id,dt_close);
+
+
+/* 3. Внешние переводы самому себе */
+
+SELECT
+    t.cli_id,
+    t.dt_rep,
+
+    SUM(CASE WHEN t.amount_in > 0
+             THEN t.amount_in ELSE 0 END) AS incoming,
+
+    SUM(CASE WHEN t.amount_out < 0
+             THEN -t.amount_out ELSE 0 END) AS outgoing
+
+INTO #car_pay
+
+FROM ALM.ehd.VW_transfers_FL_det t WITH (NOLOCK)
+
+INNER JOIN #car_clients c
+    ON c.cli_id = t.cli_id
+
+WHERE t.dt_rep >= @HistoryFrom
+  AND t.dt_rep <= @DateTo
+
+  AND t.direction_type = N'Переводы себе'
+  AND t.transaction_type <> N'Внутренние переводы'
+  AND t.spec_cat NOT IN ('BR','SR','FU')
+  AND t.transit_max_id IS NULL
+
+GROUP BY
+    t.cli_id,
+    t.dt_rep
+
+OPTION (MAXDOP 1, RECOMPILE);
+
+CREATE UNIQUE CLUSTERED INDEX IX_car_pay
+ON #car_pay(cli_id,dt_rep);
+
+
+/* 4. Последовательность событий */
+
+;WITH openings AS (
+
+    SELECT
+        cli_id,
+        dt_open,
+        SUM(open_amount) AS open_amount
+
+    FROM #car_open
+
+    GROUP BY cli_id,dt_open
 
 ),
 
-base AS (
-
-    SELECT
-        d.dt_rep,
-        g.cohort_code,
-        g.client_group,
-        b.bonus_code,
-        b.bonus_name,
-
-        ISNULL(a.portfolio,0) AS portfolio,
-        ISNULL(a.clients_count,0) AS clients_count
-
-    FROM @Dates d
-    CROSS JOIN @Cohorts g
-    CROSS JOIN @Bonuses b
-
-    LEFT JOIN aggr a
-        ON a.dt_rep = d.dt_rep
-       AND a.cohort_code = g.cohort_code
-       AND a.bonus_code = b.bonus_code
-
-),
-
-calc AS (
+prev AS (
 
     SELECT *,
 
-        portfolio - LAG(portfolio) OVER (
-            PARTITION BY cohort_code,bonus_code
-            ORDER BY dt_rep
-        ) AS delta_month,
+        LAG(dt_open) OVER (
+            PARTITION BY cli_id
+            ORDER BY dt_open
+        ) AS prev_open
 
-        portfolio - FIRST_VALUE(portfolio) OVER (
-            PARTITION BY cohort_code,bonus_code
-            ORDER BY dt_rep
-        ) AS delta_ytd
+    FROM openings
 
-    FROM base
+),
+
+windows AS (
+
+    SELECT *,
+
+        CASE
+            WHEN DATEADD(day,1,prev_open)
+                 > DATEADD(day,-@LookbackDays,dt_open)
+
+                THEN DATEADD(day,1,prev_open)
+
+            ELSE DATEADD(day,-@LookbackDays,dt_open)
+
+        END AS window_from
+
+    FROM prev
 
 )
 
 SELECT
-    dt_rep,
-    client_group,
-    bonus_name,
-    clients_count,
+    w.cli_id,
+    w.dt_open,
+    w.open_amount,
 
-    CAST(portfolio/1e9 AS decimal(18,4))
-        AS portfolio_bln,
+    ISNULL(c.closed_amount,0) AS closed_amount,
 
-    CAST(delta_month/1e9 AS decimal(18,4))
-        AS delta_month_bln,
+    ISNULL(o.outgoing,0) AS outgoing,
 
-    CAST(delta_ytd/1e9 AS decimal(18,4))
-        AS delta_ytd_bln
+    ISNULL(i.incoming,0) AS incoming,
 
-FROM calc
+    o.last_out_date,
+
+    m.matched_amount,
+
+    CASE
+        WHEN m.matched_amount >= w.open_amount * @MinShare
+            THEN 1 ELSE 0
+    END AS carousel_flag
+
+INTO #car_result
+
+FROM windows w
+
+/* Закрытия, после которых был внешний перевод */
+
+OUTER APPLY (
+
+    SELECT
+        SUM(c.close_amount) AS closed_amount
+
+    FROM #car_close c
+
+    WHERE c.cli_id = w.cli_id
+      AND c.dt_close BETWEEN w.window_from AND w.dt_open
+
+      AND EXISTS (
+          SELECT 1
+          FROM #car_pay p
+
+          WHERE p.cli_id = w.cli_id
+            AND p.outgoing > 0
+            AND p.dt_rep >= c.dt_close
+            AND p.dt_rep <= DATEADD(
+                day,@DaysAfterClose,c.dt_close
+            )
+            AND p.dt_rep <= w.dt_open
+      )
+
+) c
+
+/* Исходящие после закрытий */
+
+OUTER APPLY (
+
+    SELECT
+        SUM(p.outgoing) AS outgoing,
+        MAX(p.dt_rep) AS last_out_date
+
+    FROM #car_pay p
+
+    WHERE p.cli_id = w.cli_id
+      AND p.dt_rep BETWEEN w.window_from AND w.dt_open
+      AND p.outgoing > 0
+
+      AND EXISTS (
+          SELECT 1
+          FROM #car_close c
+
+          WHERE c.cli_id = w.cli_id
+            AND c.dt_close >= w.window_from
+            AND p.dt_rep BETWEEN c.dt_close
+                AND DATEADD(day,@DaysAfterClose,c.dt_close)
+      )
+
+) o
+
+/* Возврат денег перед новым открытием */
+
+OUTER APPLY (
+
+    SELECT
+        SUM(p.incoming) AS incoming
+
+    FROM #car_pay p
+
+    WHERE p.cli_id = w.cli_id
+      AND p.dt_rep > o.last_out_date
+
+      AND p.dt_rep BETWEEN
+          DATEADD(day,-@DaysBeforeOpen,w.dt_open)
+          AND w.dt_open
+
+) i
+
+/* Максимальный сопоставимый объем */
+
+CROSS APPLY (
+
+    SELECT MIN(v.amount) AS matched_amount
+
+    FROM (VALUES
+        (CAST(w.open_amount AS decimal(28,2))),
+        (CAST(ISNULL(c.closed_amount,0) AS decimal(28,2))),
+        (CAST(ISNULL(o.outgoing,0) AS decimal(28,2))),
+        (CAST(ISNULL(i.incoming,0) AS decimal(28,2)))
+    ) v(amount)
+
+) m
+
+OPTION (MAXDOP 1, RECOMPILE);
+
+
+/* =====================================================
+   SELECT 1. МАСШТАБ ПОТЕНЦИАЛЬНОЙ КАРУСЕЛИ
+   ===================================================== */
+
+;WITH clients AS (
+
+    SELECT
+        cli_id,
+
+        SUM(open_amount) AS open_amount,
+        SUM(matched_amount) AS matched_amount,
+
+        SUM(carousel_flag) AS cycles_count,
+
+        SUM(
+            CASE WHEN carousel_flag = 1
+                 THEN matched_amount ELSE 0 END
+        ) AS strict_matched_amount
+
+    FROM #car_result
+
+    GROUP BY cli_id
+
+)
+
+SELECT
+    COUNT(*) AS clients_total,
+
+    SUM(CASE WHEN cycles_count >= 1
+             THEN 1 ELSE 0 END) AS carousel_clients,
+
+    SUM(CASE WHEN cycles_count >= 2
+             THEN 1 ELSE 0 END) AS repeated_carousel_clients,
+
+    SUM(cycles_count) AS cycles_count,
+
+    SUM(open_amount)/1e9 AS all_new_money_deposits_bln,
+
+    SUM(matched_amount)/1e9 AS potential_carousel_bln,
+
+    SUM(strict_matched_amount)/1e9 AS strict_carousel_bln,
+
+    SUM(CASE WHEN cycles_count >= 2
+             THEN strict_matched_amount ELSE 0 END)/1e9
+        AS repeated_carousel_bln,
+
+    100.0 * SUM(strict_matched_amount)
+        / NULLIF(SUM(open_amount),0)
+        AS carousel_share_pct
+
+FROM clients;
+
+
+/* =====================================================
+   SELECT 2. Детализация потенциальных циклов
+   ===================================================== */
+
+;WITH detail AS (
+
+    SELECT *,
+
+        SUM(carousel_flag) OVER (
+            PARTITION BY cli_id
+        ) AS client_cycles_count
+
+    FROM #car_result
+
+)
+
+SELECT *
+
+FROM detail
+
+WHERE carousel_flag = 1
 
 ORDER BY
-    dt_rep,
-    cohort_code,
-    bonus_code
-
-OPTION (MAXDOP 1);
+    client_cycles_count DESC,
+    cli_id,
+    dt_open;
