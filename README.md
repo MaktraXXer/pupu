@@ -1,95 +1,96 @@
-Посмотрел вложение. **На 18 декабря 2026 года функция с параметрами по умолчанию должна показывать неделю 10–16 декабря.** В коде конец недели — среда, `@DataLag = 0`.
+USE [ALM_TEST];
+GO
 
-Но заметил, что во вложении дважды приведена одна и та же функция MASS, а не MASS и PRIVATE.
+SET ANSI_NULLS ON;
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
 
-### **1. Принудительный вызов за неделю 10–16 декабря**
-
-**MASS:**
-
-```
-SELECT *
-FROM ALM_TEST.reports.fn_NewAttractionVolumes_forDimaMASS_Weekly_PQ
+ALTER FUNCTION [urep_ex].[fn_report_FL_NewKopilki_Flt]
 (
-    '20261216', 1, DEFAULT, DEFAULT, DEFAULT, 0, 0
+      @rep_dt DATE = NULL
+    , @incl_float BIT = 0
 )
-ORDER BY WeekEnd DESC, Segment;
-```
+RETURNS TABLE
+AS
+RETURN
+WITH rep_dt AS (
+    SELECT COALESCE(
+        @rep_dt,
+        (SELECT MAX(dt_rep) FROM ALM.ALM.balance_rest_all_AGG)
+    ) AS dt
+),
+balance_src AS (
+    SELECT
+        rdt.dt AS rep_dt,
+        t.con_id,
+        t.DT_OPEN,
+        t.OUT_RUB,
+        t.cur,
+        CAST(t.rate_con AS decimal(9,4)) AS rate_balance,
+        t.rate_trf,
+        ISNULL(t.is_floatrate, 0) AS is_floatrate,
 
-**PRIVATE** (если название и параметры функции остались прежними):
+        CASE
+            WHEN LOWER(t.PROD_NAME_res) LIKE N'%ультра%'
+              OR t.rate_con_src = N'счет ультра,вручную'
+                THEN 1 ELSE 0
+        END AS is_ultra,
 
-```
-SELECT *
-FROM ALM_TEST.reports.fn_NewAttractionVolumes_forDimaPRIVATE_Weekly_PQ
-(
-    '20261216', 1, DEFAULT, DEFAULT, DEFAULT, 0, 0
-)
-ORDER BY WeekEnd DESC, Segment;
-```
+        CASE
+            WHEN t.dt_open >= DATEADD(day, 1, EOMONTH(
+                t.dt_rep,
+                CASE WHEN CAST(t.dt_rep AS date) = EOMONTH(t.dt_rep)
+                     THEN -1 ELSE -2 END
+            ))
+             AND t.dt_open < DATEADD(day, 1, t.dt_rep)
+                THEN 1 ELSE 0
+        END AS is_recent,
 
-Считаем только одну неделю вместо девяти, поэтому должно быть быстрее.
+        CASE WHEN t.dt_open = t.dt_rep
+             THEN DATEADD(day, 1, t.dt_rep)
+             ELSE t.dt_rep
+        END AS eff_dt
 
-### **2. Проверяем наличие баланса на необходимые даты**
+    FROM rep_dt AS rdt
+    JOIN ALM.ALM.vw_balance_rest_all AS t
+      ON t.dt_rep = rdt.dt
+    WHERE t.acc_role = N'LIAB'
+      AND t.block_name = N'Привлечение ФЛ'
+      AND t.section_name = N'Накопительный счёт'
+      AND t.od_flag = 1
+      AND t.OUT_RUB IS NOT NULL
+      AND (@incl_float = 1 OR ISNULL(t.is_floatrate, 0) = 0)
+),
+joined AS (
+    SELECT b.*, r.rate AS rate_liq
+    FROM balance_src AS b
+    OUTER APPLY (
+        SELECT TOP (1) r.rate
+        FROM LIQUIDITY.liq.DepositContract_Rate AS r
+        WHERE r.con_id = b.con_id
+          AND b.eff_dt BETWEEN r.dt_from AND r.dt_to
+        ORDER BY r.dt_from DESC, r.dt_to DESC
+    ) AS r
+),
+rate_calc AS (
+    SELECT
+        b.*,
+        CAST(
+            CASE
+                WHEN b.con_id = 32087877 THEN 0.1450
 
-```
-SELECT
-    dt_rep,
-    COUNT_BIG(*) AS rows_count,
-    COUNT(DISTINCT con_id) AS contracts_count,
-    SUM(out_rub) / 1e9 AS balance_bln
-FROM ALM.ALM.vw_balance_rest_all
-WHERE dt_rep IN ('20261209', '20261216')
-  AND section_name = N'Срочные'
-  AND block_name = N'Привлечение ФЛ'
-  AND od_flag = 1
-  AND cur = '810'
-  AND out_rub > 0
-GROUP BY dt_rep
-ORDER BY dt_rep
-OPTION (MAXDOP 1, RECOMPILE);
-```
+                WHEN b.is_ultra = 0 AND b.is_recent = 1 THEN
+                    CASE
+                        WHEN b.rate_liq IS NULL THEN b.rate_balance
+                        WHEN b.rate_balance IS NULL THEN b.rate_liq
+                        WHEN b.rate_balance >= b.rate_liq THEN b.rate_balance
+                        ELSE b.rate_liq
+                    END
 
-Функциям нужны обе даты:
-
-- **9 декабря** — баланс перед началом недели;
-- **16 декабря** — баланс на конец недели.
-
-### **3. Проверяем, какую неделю определяет SQL Server**
-
-```
-DECLARE @dt date = CAST(GETDATE() AS date);
-
-SELECT
-    GETDATE() AS server_datetime,
-    DATEADD(day, -6, w.WeekEnd) AS WeekStart,
-    w.WeekEnd
-FROM (
-    SELECT DATEADD(day,
-        -((DATEDIFF(day,'19000103',@dt) % 7 + 7) % 7),
-        @dt
-    ) AS WeekEnd
-) w;
-```
-
-Ожидаемый результат:
-
-| WeekStart  | WeekEnd    |
-| ---------- | ---------- |
-| 2026-12-10 | 2026-12-16 |
-
-### **4. Проверяем версии установленных функций**
-
-```
-USE ALM_TEST;
-
-SELECT
-    SCHEMA_NAME(schema_id) AS schema_name,
-    name,
-    modify_date
-FROM sys.objects
-WHERE name LIKE '%Weekly_PQ%'
-ORDER BY name;
-```
-
-**Важный момент:** даже при отсутствии новых привлечений функция MASS из вложения должна вернуть строку «Закрытые вклады», поскольку она формируется безусловно на каждой неделе.
-
-Если принудительный вызов возвращает 16 декабря, а коллега не видит эту неделю в Excel, я бы в первую очередь проверял обновление Power Query, его параметры и фильтры, а не переписывал функции.
+                WHEN b.rate_liq IS NULL THEN
+                    CASE
+                        WHEN b.rate_balance < 0
+                            THEN COALESCE(p.rate_pos, b.rate_balance)
+                        ELSE b.rate_balance
+                    END
