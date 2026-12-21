@@ -1,10 +1,39 @@
-CAST(
-    SUM(
-        CASE
-            WHEN rate_con_src = 'M subsid'
-            THEN (rate_con - rate_int) * out_rub
-            ELSE 0
-        END
-    ) / NULLIF(SUM(out_rub), 0)
-    AS decimal(18,6)
-) AS Средневзв_Субсидия
+SELECT
+    SUM(CASE WHEN t.OUT_RUB <= 1500000
+        THEN t.OUT_RUB ELSE 0 END) AS [0-1.5 млн],
+
+    SUM(CASE WHEN t.OUT_RUB > 1500000 AND t.OUT_RUB <= 3000000
+        THEN t.OUT_RUB ELSE 0 END) AS [1.5-3 млн],
+
+    SUM(CASE WHEN t.OUT_RUB > 3000000 AND t.OUT_RUB <= 5000000
+        THEN t.OUT_RUB ELSE 0 END) AS [3-5 млн],
+
+    SUM(CASE WHEN t.OUT_RUB > 5000000 AND t.OUT_RUB <= 10000000
+        THEN t.OUT_RUB ELSE 0 END) AS [5-10 млн],
+
+    SUM(CASE WHEN t.OUT_RUB > 10000000 AND t.OUT_RUB <= 100000000
+        THEN t.OUT_RUB ELSE 0 END) AS [10-100 млн],
+
+    SUM(CASE WHEN t.OUT_RUB > 100000000 AND t.OUT_RUB <= 500000000
+        THEN t.OUT_RUB ELSE 0 END) AS [100-500 млн],
+
+    SUM(CASE WHEN t.OUT_RUB > 500000000 AND t.OUT_RUB <= 1000000000
+        THEN t.OUT_RUB ELSE 0 END) AS [500-1000 млн],
+
+    SUM(CASE WHEN t.OUT_RUB > 1000000000
+        THEN t.OUT_RUB ELSE 0 END) AS [1000+ млн],
+
+    SUM(t.OUT_RUB) AS [Итого]
+
+FROM ALM.ALM.VW_Balance_Rest_All t WITH (NOLOCK)
+
+WHERE t.DT_REP = '20261219'
+    AND t.DT_CLOSE >= '20261220'
+    AND t.DT_CLOSE <  '20270112'
+    AND t.SECTION_NAME = N'Срочные'
+    AND t.BLOCK_NAME = N'Привлечение ФЛ'
+    AND t.OD_FLAG = 1
+    AND t.OUT_RUB IS NOT NULL
+    AND t.IS_FLOATRATE = 0
+    AND t.CUR = '810'
+    AND t.SEGMENT_ID IN ('s01', 'D01');
