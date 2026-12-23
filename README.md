@@ -2,6 +2,8 @@ USE [ALM_TEST];
 SET NOCOUNT ON;
 
 -- Запустить целиком. Одна таблица, 4 строки на каждый месяц. Объёмы в млрд руб.
+-- Тариф НД определяем по справочнику промоставок. Сравнения с базой нет.
+-- Надбавки нужны только для разбивки. Вклады под 15% исключены из всех четырёх строк.
 -- Каждая дата задаёт календарный месяц. Указывайте только завершённые месяцы.
 DECLARE @FirstMonth date = '20260101';
 DECLARE @LastMonth  date = '20261130';
@@ -12,7 +14,7 @@ DECLARE @Start date = DATEFROMPARTS(YEAR(@FirstMonth),MONTH(@FirstMonth),1);
 DECLARE @End date = EOMONTH(@LastMonth);
 DECLARE @m date = @Start, @eps decimal(12,9) = 0.0000005;
 
-DROP TABLE IF EXISTS #nd26_months,#nd26_bal,#nd26_base,#nd26_price,#nd26_target,
+DROP TABLE IF EXISTS #nd26_months,#nd26_bal,#nd26_price,#nd26_target,
                      #nd26_hist,#nd26_open,#nd26_days,#nd26_budget,#nd26_marks;
 
 -- Цикл создаёт только календарь. История клиентов обрабатывается сразу за весь период.
@@ -73,25 +75,7 @@ FROM (VALUES
                   WHERE fc.CON_ID = v.CON_ID
               )
             THEN 1 ELSE 0
-        END AS is_float,
-        CASE
-            WHEN v.termdays BETWEEN 26 AND 44 THEN 31
-            WHEN v.termdays BETWEEN 45 AND 70 THEN 61
-            WHEN v.termdays BETWEEN 85 AND 119 THEN 91
-            WHEN v.termdays BETWEEN 120 AND 140 THEN 122
-            WHEN v.termdays BETWEEN 141 AND 170 THEN 151
-            WHEN v.termdays BETWEEN 175 AND 200 THEN 181
-            WHEN v.termdays BETWEEN 201 AND 230 THEN 212
-            WHEN v.termdays BETWEEN 231 AND 250 THEN 243
-            WHEN v.termdays BETWEEN 251 AND 290 THEN 274
-            WHEN v.termdays BETWEEN 340 AND 405 THEN 367
-            WHEN v.termdays BETWEEN 540 AND 621 THEN 550
-            WHEN v.termdays BETWEEN 720 AND 763 THEN 730
-            WHEN v.termdays BETWEEN 1090 AND 1140 THEN 1100
-            WHEN v.termdays BETWEEN 1450 AND 1475 THEN 1460
-            WHEN v.termdays BETWEEN 1795 AND 1830 THEN 1825
-            ELSE v.termdays
-        END AS base_term
+        END AS is_float
     FROM #nd26_months m
     JOIN ALM.ALM.vw_balance_rest_all v ON v.dt_rep=m.dt_rep
        AND v.dt_open>=m.month_start AND v.dt_open<DATEADD(day,1,m.dt_rep)
@@ -126,67 +110,40 @@ INTO #nd26_bal
 FROM src s
 OPTION(MAXDOP 1, RECOMPILE);
 
--- 2. Ставка базы PRIVATE на дату открытия. Один поиск на сочетание даты, срока и выплаты.
-;WITH keys_used AS (
-    SELECT DISTINCT dt_open,base_term,at_end
-    FROM #nd26_bal
-    WHERE is_advance=0 AND is_float=0 AND rate_con IS NOT NULL
-)
-SELECT k.dt_open,k.base_term,k.at_end,
-       CASE WHEN b.raw_rate>1 THEN b.raw_rate/100.0 ELSE b.raw_rate END AS base_rate
-INTO #nd26_base
-FROM keys_used k
-OUTER APPLY (
-    SELECT TOP (1) TRY_CONVERT(decimal(18,8),b.[rate]) AS raw_rate
-    FROM ALM_TEST.alm_history.base_rates b
-    WHERE b.[customer segment]='private' AND TRY_CONVERT(int,b.[term])=k.base_term
-      AND b.[convention]=CASE WHEN k.at_end=1 THEN 'at the end' ELSE 'every month' END
-      AND b.start_date<=k.dt_open AND (b.end_date IS NULL OR b.end_date>=k.dt_open)
-    ORDER BY b.start_date DESC
-) b
-OPTION(MAXDOP 1, RECOMPILE);
-CREATE UNIQUE CLUSTERED INDEX ix_base ON #nd26_base(dt_open,base_term,at_end);
-
--- Строгое совпадение со справочником. Любые 15% выше базы остаются вне тарифа НД.
--- Прочие ставки выше базы нужны для деления прироста между вкладами одного дня.
+-- 2. Совпадение с тарифом НД на дату открытия по сроку, сумме, выплате и ставке.
+-- Сумма для сравнения и отчёта берётся на конец месяца, как в исходной выборке.
+-- EXISTS защищает от дублирования вклада при пересечении интервалов справочника.
+-- Вклады под 15% сохраняем только для распределения прироста за один день.
 SELECT s.dt_rep,s.month_start,s.CLI_ID,s.CON_ID,s.dt_open,s.rub,
-       CASE WHEN d.id IS NOT NULL THEN 1 ELSE 0 END AS is_nd,
-       CASE WHEN b.base_rate IS NULL THEN 1 ELSE 0 END AS missing_base
+       CASE WHEN ABS(s.rate_con-0.1500)<=@eps THEN 0 ELSE 1 END AS is_nd
 INTO #nd26_price
 FROM #nd26_bal s
-LEFT JOIN #nd26_base b ON b.dt_open=s.dt_open AND b.base_term=s.base_term AND b.at_end=s.at_end
-OUTER APPLY (
-    SELECT TOP (1) d.id
-    FROM ALM_TEST.WORK.promo_new_money_rate_dict d
-    WHERE ABS(s.rate_con-0.1500)>@eps
-      AND s.dt_open BETWEEN d.date_from AND d.date_to
-      AND s.termdays BETWEEN d.term_min AND d.term_max
-      AND s.OUT_RUB BETWEEN d.amount_from AND d.amount_to
-      AND d.conv_type=CASE WHEN s.at_end=1 THEN 'AT_THE_END' ELSE 'NOT_AT_THE_END' END
-      AND ABS(s.rate_con-d.promo_rate)<=@eps
-    ORDER BY d.id DESC
-) d
 WHERE s.is_advance=0 AND s.is_float=0 AND s.rate_con IS NOT NULL
-  AND (s.rate_con>b.base_rate+@eps OR b.base_rate IS NULL)
+  AND (
+       ABS(s.rate_con-0.1500)<=@eps
+       OR EXISTS (
+           SELECT 1
+           FROM ALM_TEST.WORK.promo_new_money_rate_dict d
+           WHERE s.dt_open BETWEEN d.date_from AND d.date_to
+             AND s.termdays BETWEEN d.term_min AND d.term_max
+             AND s.OUT_RUB BETWEEN d.amount_from AND d.amount_to
+             AND d.conv_type=CASE WHEN s.at_end=1 THEN 'AT_THE_END' ELSE 'NOT_AT_THE_END' END
+             AND ABS(s.rate_con-d.promo_rate)<=@eps
+       )
+  )
 OPTION(MAXDOP 1, RECOMPILE);
 
--- Не подменяем отсутствие среза или всего справочника за месяц нулём.
+-- Нет совпадений при наличии обоих источников за месяц = 0.
+-- Если за весь месяц нет открытий PRIVATE в срезе или нет ни одного тарифа, оставляем NULL.
 UPDATE m SET ready=0
 FROM #nd26_months m
 WHERE NOT EXISTS (SELECT 1 FROM #nd26_bal s WHERE s.dt_rep=m.dt_rep)
    OR NOT EXISTS (SELECT 1 FROM ALM_TEST.WORK.promo_new_money_rate_dict d
-                  WHERE d.date_from<=m.dt_rep AND d.date_to>=m.month_start)
-   OR NOT EXISTS (SELECT 1 FROM ALM_TEST.alm_history.base_rates b
-                  WHERE b.[customer segment]='private' AND b.start_date<=m.dt_rep
-                    AND (b.end_date IS NULL OR b.end_date>=m.month_start))
-   OR (EXISTS (SELECT 1 FROM #nd26_price p WHERE p.dt_rep=m.dt_rep AND p.is_nd=1 AND p.missing_base=1)
-       AND NOT EXISTS (SELECT 1 FROM #nd26_price p WHERE p.dt_rep=m.dt_rep AND p.is_nd=1 AND p.missing_base=0));
+                  WHERE d.date_from<=m.dt_rep AND d.date_to>=m.month_start);
 IF EXISTS (SELECT 1 FROM #nd26_months WHERE ready=0)
-    PRINT N'NULL по месяцу: проверьте срез PRIVATE и наличие сопоставимых справочных ставок.';
-IF EXISTS (SELECT 1 FROM #nd26_price WHERE is_nd=1 AND missing_base=1)
-    PRINT N'Есть совпадения с тарифом НД без базы. Они исключены по правилам отчёта.';
+    PRINT N'Для месяцев с NULL проверьте наличие открытий PRIVATE на конец месяца и тарифов НД за этот месяц.';
 
-DROP TABLE #nd26_bal,#nd26_base;
+DROP TABLE #nd26_bal;
 CREATE CLUSTERED INDEX ix_price ON #nd26_price(CLI_ID,dt_open,CON_ID);
 
 -- Только тариф НД. Берём последнюю доступную запись, как в отчёте за отдельный месяц.
@@ -202,7 +159,7 @@ OUTER APPLY (
     WHERE a.CON_ID=p.CON_ID
     ORDER BY a.DT_UPDATE DESC,a.loaddate DESC
 ) a
-WHERE p.is_nd=1 AND p.missing_base=0
+WHERE p.is_nd=1
 OPTION(MAXDOP 1, RECOMPILE);
 
 -- 3. Список клиентов с тарифом НД и их история рублёвых договоров.
@@ -226,12 +183,13 @@ GROUP BY h.CLI_ID,h.CON_ID
 OPTION (MAXDOP 1, RECOMPILE);
 CREATE UNIQUE CLUSTERED INDEX ix_hist ON #nd26_hist(CLI_ID,CON_ID);
 
--- Если в день открытия было несколько фиксированных вкладов выше базы, у них один прирост.
+-- Если в день открытия клиент оформил несколько вкладов по тарифу НД и под 15%,
+-- прирост делим между ними пропорционально суммам на открытии.
+-- Остальные договоры клиента учитываем в совокупном остатке и его историческом максимуме.
 ;WITH deals AS (
     SELECT DISTINCT p.CLI_ID,p.CON_ID,p.dt_open,t.month_start
     FROM #nd26_price p
     JOIN #nd26_target t ON t.CLI_ID=p.CLI_ID AND t.dt_open=p.dt_open
-    WHERE p.missing_base=0
 ),
 first_dates AS (
     SELECT CLI_ID,MIN(dt_open) AS first_dt FROM #nd26_hist GROUP BY CLI_ID
